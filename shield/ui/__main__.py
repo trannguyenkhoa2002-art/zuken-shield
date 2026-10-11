@@ -66,6 +66,17 @@ from shield.security.evidence_model import confidence_cell, describe as describe
 from shield import __creator__, __display_version__, __version__
 from shield.ui import theme
 from shield.ui.client import SocketClient
+from shield.ui.event_catalog import (
+    CATEGORIES,
+    CatalogEntry,
+    EventCatalog,
+    category_key,
+    category_of,
+    display_value,
+    escape_identifier,
+    kind_name_key,
+    needs_escaped_display,
+)
 from shield.ui.evidence_view import (
     DISPLAY_BUDGET,
     INPUT_INT_MAX,
@@ -2298,6 +2309,47 @@ class EvidenceTab(QWidget, I18nMixin):
             mode_row.addWidget(box)
         layout.addLayout(mode_row)
 
+        # Danh mục loại event (Sprint 2, docs/LOG_ARCHITECTURE_V2.md §9). Chọn
+        # nhóm -> chọn loại -> "Xem event" điền đúng hai ô `kind`/`source` ở
+        # trên rồi chạy CHÍNH tìm kiếm đã có. Không có đường tìm thứ hai.
+        self.catalog = EventCatalog()
+        self._kind_entries: list[CatalogEntry] = []
+        # Exact provenance is independent for each input; None means manual.
+        # A binding is (raw catalog value, box text Qt actually shows after
+        # setText). They can differ: QLineEdit drops a leading U+FEFF. Search
+        # compares the box with the SHOWN snapshot and sends the RAW value.
+        # An empty bound string is valid (Any source), never a missing binding.
+        self._exact_bindings: dict[str, tuple[str, str] | None] = {"kind": None,
+                                                                   "source": None}
+        self._f_kind.textChanged.connect(lambda _text: self._drop_exact_binding("kind"))
+        self._f_source.textChanged.connect(lambda _text: self._drop_exact_binding("source"))
+        catalog_row = row_layout()
+        self.category_combo = QComboBox()
+        self.category_combo.currentIndexChanged.connect(lambda _i: self._refresh_catalog_kinds())
+        catalog_row.addWidget(self.category_combo)
+        self.kind_combo = QComboBox()
+        self.kind_combo.setMinimumContentsLength(32)
+        self.kind_combo.currentIndexChanged.connect(lambda _i: self._refresh_catalog_controls())
+        catalog_row.addWidget(self.kind_combo, 1)
+        self.catalog_btn = QPushButton()
+        self.catalog_btn.clicked.connect(self.search_catalog_entry)
+        catalog_row.addWidget(self.catalog_btn)
+        # Bỏ khớp chính xác MỘT CÁCH TƯỜNG MINH: cần khi ô trông rỗng (Qt đã
+        # bỏ BOM) — xoá một ô vốn rỗng không đổi chữ, nên không huỷ được gì.
+        self.catalog_release_btn = QPushButton()
+        self.catalog_release_btn.clicked.connect(self.release_exact_bindings)
+        self.catalog_release_btn.setVisible(False)
+        catalog_row.addWidget(self.catalog_release_btn)
+        layout.addLayout(catalog_row)
+        self.catalog_label = QLabel()
+        self.catalog_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.catalog_label.setWordWrap(True)
+        self.catalog_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        layout.addWidget(self.catalog_label)
+        self.bind(lambda: self.catalog_btn.setText(t("catalog.show_events")))
+        self.bind(lambda: self.catalog_release_btn.setText(t("catalog.release_exact")))
+        self.bind(self._retranslate_catalog)
+
         id_row = row_layout()
         for name, key in (("incident_id", "evidence.filter.incident"),
                           ("alert_id", "evidence.filter.alert"),
@@ -2360,6 +2412,123 @@ class EvidenceTab(QWidget, I18nMixin):
         for index, (key, _seconds) in enumerate(self.WINDOWS):
             self.window_combo.setItemText(index, t(key))
 
+    # --- danh mục loại event ---
+
+    def _retranslate_catalog(self) -> None:
+        current = self.category_combo.currentData()
+        self.category_combo.blockSignals(True)
+        self.category_combo.clear()
+        for category in CATEGORIES:
+            self.category_combo.addItem(t(category_key(category)), category)
+        index = self.category_combo.findData(current) if current else 0
+        self.category_combo.setCurrentIndex(max(0, index))
+        self.category_combo.blockSignals(False)
+        self._refresh_catalog_kinds()
+
+    def _entry_text(self, entry: CatalogEntry) -> str:
+        """Tên dễ đọc — `kind` gốc · nguồn. Giá trị kỹ thuật luôn hiện kèm."""
+        key = kind_name_key(entry.kind)
+        name = t(key) if key else t("catalog.kind_unnamed")
+        source = display_value(entry.source) if entry.source else t("catalog.any_source")
+        return f"{name} — {display_value(entry.kind)} · {source}"
+
+    def _refresh_catalog_kinds(self) -> None:
+        """Dựng lại danh sách loại của nhóm đang chọn, GIỮ mục đang chọn."""
+        category = self.category_combo.currentData() or CATEGORIES[0]
+        index = self.kind_combo.currentIndex()
+        selected = self._kind_entries[index] if 0 <= index < len(self._kind_entries) else None
+        entries = self.catalog.entries(category)
+        self.kind_combo.blockSignals(True)
+        self.kind_combo.clear()
+        for entry in entries:
+            self.kind_combo.addItem(self._entry_text(entry))
+        self._kind_entries = entries
+        self.kind_combo.setCurrentIndex(entries.index(selected) if selected in entries else
+                                        (0 if entries else -1))
+        self.kind_combo.blockSignals(False)
+        self._refresh_catalog_controls()
+
+    def _refresh_catalog_controls(self) -> None:
+        index = self.kind_combo.currentIndex()
+        self.catalog_btn.setEnabled(0 <= index < len(self._kind_entries))
+        text = t("catalog.scope").format(observed=len(self.catalog.observed_pairs()))
+        text += "\n" + t("catalog.filters_kept")
+        bound = {field: binding for field, binding in self._exact_bindings.items()
+                 if binding is not None}
+        if bound:
+            fields = ", ".join(t(f"evidence.filter.{field}") for field in bound)
+            text += "\n" + t("catalog.exact_active").format(fields=fields)
+        for field, (raw, shown) in bound.items():
+            if needs_escaped_display(raw, shown):
+                # Ô nhập không cho thấy đúng giá trị (BOM, ký tự vô hình,
+                # khoảng trắng): nói rõ giá trị THẬT đang được dùng, dạng thoát.
+                text += "\n" + t("catalog.exact_value").format(
+                    field=t(f"evidence.filter.{field}"), value=escape_identifier(raw))
+        self.catalog_release_btn.setVisible(bool(bound))
+        if self.catalog.omitted:
+            text += "\n" + t("catalog.omitted").format(limit=self.catalog.max_observed,
+                                                       count=self.catalog.omitted)
+        self.catalog_label.setText(text)
+
+    def _observe(self, event) -> None:
+        """Một event đã thấy (trực tiếp hoặc kết quả đã tải) cập nhật danh mục.
+        Chỉ đọc `source`/`kind`; không đổi event, không đổi bảng."""
+        omitted = self.catalog.omitted
+        if self.catalog.observe(event):
+            if category_of(event.get("kind")) == self.category_combo.currentData():
+                self._refresh_catalog_kinds()
+            else:
+                self._refresh_catalog_controls()
+        elif self.catalog.omitted != omitted:
+            # Danh mục đầy: không có mục mới nên KHÔNG dựng lại ô chọn, nhưng
+            # cảnh báo phải đổi ngay — nếu không, việc bỏ qua là âm thầm.
+            self._refresh_catalog_controls()
+
+    def search_catalog_entry(self) -> None:
+        """Xem event của loại đã chọn: điền `kind` (và `source` nếu mục gắn với
+        một nguồn) vào hai ô lọc đã có để người dùng thấy, rồi tìm như bấm "Tìm"
+        — nhưng với ĐÚNG giá trị gốc của mục, không qua `.strip()` của ô nhập.
+        `" a "` vẫn là `" a "`; `"   "` vẫn là một ràng buộc, không thành rỗng
+        (= bỏ lọc). Chỉ mục "mọi nguồn" mới có `source` rỗng."""
+        index = self.kind_combo.currentIndex()
+        if not 0 <= index < len(self._kind_entries):
+            return
+        entry = self._kind_entries[index]
+        self._f_kind.setText(entry.kind)        # huỷ ràng buộc cũ (textChanged)...
+        self._f_source.setText(entry.source)
+        # Establish both only after populating the boxes, snapshotting what Qt
+        # actually shows; edits invalidate one field.
+        self._exact_bindings = {"kind": (entry.kind, self._f_kind.text()),
+                                "source": (entry.source, self._f_source.text())}
+        self._refresh_catalog_controls()
+        self.search()
+
+    def _drop_exact_binding(self, field: str) -> None:
+        if self._exact_bindings[field] is not None:
+            self._exact_bindings[field] = None
+            self._refresh_catalog_controls()
+
+    def release_exact_bindings(self) -> None:
+        """Bỏ cả hai ràng buộc chính xác theo yêu cầu tường minh; chữ trong ô
+        giữ nguyên và từ đây được tìm như gõ tay (cắt khoảng trắng)."""
+        for field in ("kind", "source"):
+            self._drop_exact_binding(field)
+
+    def _kind_source_filters(self) -> tuple[str, str]:
+        """Resolve each field once: unchanged catalog value, otherwise manual trim."""
+        def resolve(field: str) -> str:
+            text = getattr(self, f"_f_{field}").text()
+            binding = self._exact_bindings[field]
+            if binding is not None:
+                raw, shown = binding
+                if text == shown:
+                    return raw
+                # Also detect programmatic changes made with signals blocked.
+                self._drop_exact_binding(field)
+            return text.strip()
+
+        return resolve("kind"), resolve("source")
+
     def _toggle_live(self, live: bool) -> None:
         """Chuyển chế độ — xem MODE_* trong `evidence_view`."""
         self.live = bool(live)
@@ -2379,6 +2548,7 @@ class EvidenceTab(QWidget, I18nMixin):
         """Một event mới từ agent. Bỏ khi đang tắt chế độ trực tiếp — KHÔNG
         xếp hàng: một hàng đợi "để phát lại" là hàng đợi không giới hạn mang
         tên khác."""
+        self._observe(event)
         if self.mode == MODE_HISTORY:
             # Bảng đang là kết quả tìm kiếm: chỉ đếm, ở dòng phụ. Trạng thái
             # tìm kiếm (đang chờ, lỗi, KHÔNG ĐẦY ĐỦ, chạm trần) phải còn nguyên.
@@ -2438,7 +2608,10 @@ class EvidenceTab(QWidget, I18nMixin):
     # --- tìm kiếm ---
 
     def search(self, *, more: bool = False) -> None:
-        """Tìm mới (đóng băng phạm vi) hoặc tải trang kế CỦA ĐÚNG phạm vi đó."""
+        """Tìm mới (đóng băng phạm vi) hoặc tải trang kế CỦA ĐÚNG phạm vi đó.
+
+        `kind`/`source` của tìm kiếm mới: xem `_kind_source_filters`.
+        """
         if more:
             request = self._session.next_page() if self.mode == MODE_HISTORY else None
             if request is None:
@@ -2468,9 +2641,10 @@ class EvidenceTab(QWidget, I18nMixin):
             self.mode = MODE_HISTORY
             self.paused_hidden = 0
             self.compat_warning = None
+            kind, source = self._kind_source_filters()
             request = self._session.start(
                 window_s=int(self.window_combo.currentData() or 3600), now=time.time(),
-                kind=self._f_kind.text().strip(), source=self._f_source.text().strip(),
+                kind=kind, source=source,
                 origin=self._f_origin.text().strip(),
                 event_id=self._f_event_id.text().strip(),
                 incident_id=self._f_incident_id.text().strip(),
@@ -2491,6 +2665,7 @@ class EvidenceTab(QWidget, I18nMixin):
         # chốt chặn cuối để bảng không bao giờ vượt DISPLAY_BUDGET.
         for event in accepted[:max(0, self.MAX_ROWS - self.table.rowCount())]:
             self._insert(event, at_top=False)
+            self._observe(event)
         self._refresh_search_status()
 
     def owns_error(self, data: dict) -> bool:

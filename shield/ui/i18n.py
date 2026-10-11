@@ -2272,6 +2272,95 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Không tải được chi tiết event (KHÔNG có nghĩa là event không tồn tại)",
         "Event detail could not be loaded (this does NOT mean the event does not exist)",
     ),
+    # --- Dynamic Event Catalog (Sprint 2): nhãn TRÌNH BÀY, không phải mức rủi ro ---
+    "evidence.field.kind_name": ("Tên loại event", "Event type name"),
+    "evidence.field.category": ("Nhóm (chỉ để trình bày)", "Category (presentation only)"),
+    "catalog.show_events": ("Xem event", "Show events"),
+    "catalog.any_source": ("mọi nguồn", "any source"),
+    "catalog.kind_unnamed": ("Loại chưa phân loại", "Unclassified type"),
+    "catalog.scope": (
+        "Danh mục: các loại event Shield đã biết, cộng {observed} cặp nguồn/loại mà cửa sổ này "
+        "đã thấy (luồng trực tiếp và kết quả đã tải). KHÔNG phải kiểm kê toàn bộ lịch sử đã lưu. "
+        "Chọn một loại sẽ tìm ĐÚNG loại đó trong khoảng thời gian đang chọn. Nhóm chỉ là nhãn "
+        "trình bày, không phải mức rủi ro.",
+        "Catalog: Shield's known event types plus {observed} source/type pairs seen by this "
+        "window (live feed and loaded results). NOT an inventory of all stored history. "
+        "Choosing a type searches the selected time range for that exact type. Categories are "
+        "presentation labels, not risk levels.",
+    ),
+    "catalog.omitted": (
+        "Danh mục đã đầy ({limit} cặp nguồn/loại). Số lần quan sát event có cặp nguồn/loại "
+        "chưa liệt kê bị bỏ qua: {count} (một cặp lặp lại được đếm mỗi lần). Bản thân các "
+        "event đó không bị ảnh hưởng.",
+        "Catalog is full ({limit} source/type pairs). Event observations with an unlisted "
+        "source/type pair not added: {count} (a repeated pair counts each time). The events "
+        "themselves are not affected.",
+    ),
+    "catalog.filters_kept": (
+        "\"Xem event\" chỉ đặt ô loại và ô nguồn; các ô lọc khác đã điền (nguồn gốc, PID, IP, "
+        "cổng, mã sự cố/cảnh báo/event) vẫn được áp dụng.",
+        "\"Show events\" sets only the type and source boxes; any other filters you have "
+        "filled in (origin, PID, IP, port, incident/alert/event ID) stay applied.",
+    ),
+    "catalog.exact_active": (
+        "Giá trị danh mục chính xác: {fields}. Sửa ô nào chỉ bỏ chế độ chính xác của ô đó.",
+        "These fields use exact catalog values: {fields}. Editing a field changes only that field.",
+    ),
+    "catalog.exact_value": (
+        "Giá trị {field} thật đang dùng (ký tự ẩn ghi dạng \\u…): {value}",
+        "Exact {field} in use (hidden characters shown as \\u…): {value}",
+    ),
+    "catalog.release_exact": ("Bỏ khớp chính xác", "Stop exact match"),
+    "catalog.cat.authentication": ("Xác thực", "Authentication"),
+    "catalog.cat.network": ("Mạng", "Network"),
+    "catalog.cat.devices": ("Thiết bị và USB", "Devices and USB"),
+    "catalog.cat.processes": ("Tiến trình", "Processes"),
+    "catalog.cat.system": ("Hệ thống và dịch vụ", "System and services"),
+    "catalog.cat.files": ("Tệp và toàn vẹn", "Files and integrity"),
+    "catalog.cat.shield": ("Nội bộ Shield", "Shield internal"),
+    "catalog.cat.other": ("Khác / chưa phân loại", "Other / unclassified"),
+    "catalog.kind.ssh_login": ("Đăng nhập SSH thành công", "SSH login succeeded"),
+    "catalog.kind.ssh_failed_password": ("Đăng nhập SSH sai mật khẩu", "SSH login failed (password)"),
+    "catalog.kind.ssh_auth_success": ("Xác thực SSH thành công (probe)", "SSH authentication succeeded (probe)"),
+    "catalog.kind.ssh_auth_failure": ("Xác thực SSH thất bại (probe)", "SSH authentication failed (probe)"),
+    "catalog.kind.sudo_failed": ("sudo thất bại", "sudo failed"),
+    "catalog.kind.sudo_failure": ("sudo thất bại (probe)", "sudo failed (probe)"),
+    "catalog.kind.tcp_syn": ("Gói TCP SYN", "TCP SYN packet"),
+    "catalog.kind.tcp_ack": ("Gói TCP ACK", "TCP ACK packet"),
+    "catalog.kind.tcp_ack_seen": ("Luồng TCP ACK mới thấy", "TCP ACK flow first seen"),
+    "catalog.kind.tcp_ack_window": ("Tổng hợp TCP ACK theo cửa sổ", "TCP ACK window summary"),
+    "catalog.kind.arp_reply": ("Phản hồi ARP", "ARP reply"),
+    "catalog.kind.arp_request": ("Yêu cầu ARP", "ARP request"),
+    "catalog.kind.ndp_advertisement": ("Quảng bá NDP (IPv6)", "NDP advertisement (IPv6)"),
+    "catalog.kind.icmp_redirect": ("Chuyển hướng ICMP", "ICMP redirect"),
+    "catalog.kind.dhcp_offer": ("Đề nghị DHCP", "DHCP offer"),
+    "catalog.kind.dns_query_out": ("Truy vấn DNS đi ra", "Outbound DNS query"),
+    "catalog.kind.dns_resolvers": ("Máy chủ DNS đang dùng", "DNS resolvers in use"),
+    "catalog.kind.host_seen": ("Thấy thiết bị trong mạng", "Host seen on network"),
+    "catalog.kind.socket_connect": ("Kết nối socket đi ra", "Outbound socket connection"),
+    "catalog.kind.listener_opened": ("Mở cổng lắng nghe", "Listening port opened"),
+    "catalog.kind.listener_closed": ("Đóng cổng lắng nghe", "Listening port closed"),
+    "catalog.kind.listener_observed": ("Cổng lắng nghe đang có", "Listening port observed"),
+    "catalog.kind.promisc_mode": ("Card mạng vào chế độ promiscuous", "Network interface entered promiscuous mode"),
+    "catalog.kind.usb_added": ("Cắm thiết bị USB", "USB device added"),
+    "catalog.kind.usb_removed": ("Rút thiết bị USB", "USB device removed"),
+    "catalog.kind.usb_new": ("Thiết bị USB mới (nhật ký kernel)", "New USB device (kernel log)"),
+    "catalog.kind.usb_device_added": ("Cắm thiết bị USB (probe)", "USB device added (probe)"),
+    "catalog.kind.process_exec": ("Tiến trình được chạy (exec)", "Process executed (exec)"),
+    "catalog.kind.process_exit": ("Tiến trình kết thúc (eBPF)", "Process exited (eBPF)"),
+    "catalog.kind.process_started": ("Tiến trình bắt đầu", "Process started"),
+    "catalog.kind.process_exited": ("Tiến trình kết thúc", "Process exited"),
+    "catalog.kind.service_changed": ("Dịch vụ thay đổi trạng thái", "Service state changed"),
+    "catalog.kind.syslog_message": ("Thông điệp syslog", "Syslog message"),
+    "catalog.kind.log_line": ("Dòng log (probe)", "Log line (probe)"),
+    "catalog.kind.file_created": ("Tệp được tạo (FIM)", "File created (FIM)"),
+    "catalog.kind.file_deleted": ("Tệp bị xoá (FIM)", "File deleted (FIM)"),
+    "catalog.kind.file_modified": ("Tệp bị sửa (FIM)", "File modified (FIM)"),
+    "catalog.kind.file_open": ("Mở tệp (eBPF)", "File opened (eBPF)"),
+    "catalog.kind.file_write": ("Ghi tệp (eBPF)", "File written (eBPF)"),
+    "catalog.kind.security_file_changed": ("Tệp bảo mật thay đổi (auditd)", "Security file changed (auditd)"),
+    "catalog.kind.response_verification_failed": ("Kiểm chứng phản ứng thất bại", "Response verification failed"),
+    "catalog.kind.probe_spool_overflow": ("Bộ đệm probe bị tràn", "Probe spool overflow"),
     # --- người xem log: trần dòng và tạm dừng ---
     "log.pause": ("Tạm dừng", "Pause"),
     "log.resume": ("Tiếp tục", "Resume"),

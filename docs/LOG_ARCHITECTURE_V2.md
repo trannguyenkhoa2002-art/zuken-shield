@@ -124,6 +124,81 @@ Filter rules:
 
 ## 8. Next increment (not in Sprint 1)
 
-- **Dynamic Event Catalog:** filter choices for `kind`/`source` from a bounded, audited query. It needs its own contract because it adds a query shape.
+- **Dynamic Event Catalog:** delivered in Sprint 2 as a presentation layer over the existing filters (§9). A backend inventory query (distinct `kind`/`source` over stored history) remains **not** implemented; it would need its own contract and index decision.
 - Moving expert queries off the agent's event loop, or onto a separate read connection with an interrupting progress handler. Today the time budget is checked only before and after the query.
 - Indexing for JSON filters.
+
+## 9. Dynamic Event Catalog (Sprint 2)
+
+Status: **Sprint 2 contract (development).** The catalog is a presentation layer in the Evidence Explorer (`shield/ui/event_catalog.py`, `EvidenceTab`). It adds **no** IPC command, query shape, schema change, index, COUNT, or second store.
+
+### 9.1 Classification
+
+Each known event `kind` maps deterministically to exactly one category (`KIND_CATEGORY`). The kinds were taken from the collectors in the source tree. The drift test (`tests/test_event_catalog.py`) imports the closed protocol lists (`log_ingest.ALLOWED_KINDS`, `packet_protocol.OBSERVATIONS`), so additions there fail it; the other collectors' kinds are checked only as a curated, hand-written list. A kind renamed or added in those emitters is **not** detected automatically — it simply appears under *Other / unclassified* until mapped.
+
+| Category | Known kinds |
+|---|---|
+| Authentication | `ssh_login`, `ssh_failed_password`, `ssh_auth_success`, `ssh_auth_failure`, `sudo_failed`, `sudo_failure` |
+| Network | `tcp_syn`, `tcp_ack`, `tcp_ack_seen`, `tcp_ack_window`, `arp_reply`, `arp_request`, `ndp_advertisement`, `icmp_redirect`, `dhcp_offer`, `dns_query_out`, `dns_resolvers`, `host_seen`, `socket_connect`, `listener_opened`, `listener_closed`, `listener_observed`, `promisc_mode` |
+| Devices and USB | `usb_added`, `usb_removed`, `usb_new`, `usb_device_added` |
+| Processes | `process_exec`, `process_exit`, `process_started`, `process_exited` |
+| System and services | `service_changed`, `syslog_message`, `log_line` |
+| Files and integrity | `file_created`, `file_deleted`, `file_modified`, `file_open`, `file_write`, `security_file_changed` |
+| Shield internal | `response_verification_failed`, `probe_spool_overflow` |
+| Other / unclassified | every other `kind` |
+
+Rules:
+
+- **Presentation only.** A category is a display label. It is not a detector decision, carries no risk score, and never changes or elevates `trust`. Nothing derives severity from category membership.
+- **Identity preserved.** `source`, `kind`, `event_id`, `trust`, origin and evidence references are unchanged. Readable names are shown *beside* the technical `kind` value, never instead of it. Searches always use the original values.
+- **Unknown kinds stay visible.** An unrecognised `kind` is listed under *Other / unclassified* as soon as it is observed. It is shown with its raw value and an "Unclassified type" label. It is never dropped and never marked suspicious.
+- **Mapping is by `kind`, source is kept.** For example, the same `process_exec` from `auditd` and from `kernel` falls in one category. Each observed source still gets its own catalog entry (§9.2), so sources are never conflated when source identity matters.
+
+### 9.2 Catalog content ("dynamic")
+
+The catalog lists:
+
+1. **All known kinds** of the selected category, each as an *any source* entry, whether or not they have been seen.
+2. **Each observed `(source, kind)` pair**, as its own entry under its category. Observation sources are the live feed (in every mode) and the rows of accepted search results.
+
+Bounds:
+
+- At most `MAX_OBSERVED = 512` observed pairs are kept. Once full, each observation of a not-yet-listed pair is **counted as an omitted observation** (`omitted`); the same omitted pair seen twice counts twice. The count is **not** the number of distinct omitted pairs: counting distinct pairs would require remembering every omitted pair, an unbounded set. The warning is shown (or updated) immediately when the count changes, without rebuilding the selector. Omission affects only the catalog list; the events themselves are untouched.
+- Values longer than 128 characters, empty values and non-strings are not listed, because truncating a value would make the search target the wrong thing.
+- Display text replaces control characters with `?`, wraps a value with leading/trailing (or only) whitespace in double quotes so `" a "` is distinguishable from `a` and `"   "` from *any source*, and is truncated to 64 characters. The stored value used for searching is the original.
+
+**Scope statement shown in the UI:** the list is the known types plus the pairs *this window* has seen. It is **not** an inventory of stored history: no backend mechanism discovers all stored kinds, and none is claimed. No counts are displayed.
+
+### 9.3 Filtering
+
+*Show events* writes the selected entry's `kind` (and `source`, or empty for *any source*) into the existing filter boxes so they are visible, then runs the existing **Search** (§2–§6): frozen scope, `request_id` correlation, 500-row display budget, honest continuation and UI input validation.
+
+**Exact identifiers.** The request carries the entry's original `kind` and `source` verbatim. They do **not** pass through the filter boxes' leading/trailing-whitespace trimming that a manual **Search** applies: `" spaced_kind "` is sent as `" spaced_kind "`, and a whitespace-only `kind` or `source` is sent as that constraint, never as empty (which would remove the filter). Only the *any source* entry has an empty `source`. Pagination reuses the frozen scope, so later pages keep the exact values. Other visible filters (origin, PID, IP, port, incident/alert/event ID) stay applied, and the UI says so.
+
+**Per-field exact provenance (ordinary Search after Show events).** Show events fills both boxes and establishes independent exact bindings for Kind and Source. Each binding holds two strings: the **raw** catalog value and a **snapshot of the text the box actually shows** after Qt populated it. They can differ: `QLineEdit` silently drops a leading U+FEFF, so `"\ufeffkind"` shows as `kind` and `"\ufeff"` as an empty box. The shared `_kind_source_filters` resolver compares each box with its *snapshot* and, while they match, sends the *raw* value verbatim, including whitespace, invisible characters and exact empty Source (Any source). Binding absence is represented explicitly by `None`, never by string truthiness.
+
+- Any edit (typing, clearing, paste, undo, programmatic text change) invalidates only that field. The edited field follows legacy manual trimming; the untouched field remains exact. Retyping or undoing to the original text does not restore provenance. Only a new Show events establishes fresh bindings for both fields.
+- Each binding is rechecked against actual text at request construction, also catching signal-blocked programmatic changes. A change and restoration entirely hidden from signals and request construction is not an observable edit; product code must not use that pattern to bypass invalidation.
+- Editing both fields makes both manual. Ordinary searches without catalog provenance retain legacy trimming.
+- PID/IP/time/other-filter edits, invalid numeric input, language switching, catalog highlighting without Show events, Live/History changes and asynchronous replies do not invalidate either binding. Invalid numeric input sends nothing and preserves the valid search state.
+- The bilingual notice names exactly which fields still use exact catalog values. Editing one field does not change the meaning of the other field.
+- Pagination uses the frozen search scope regardless of subsequent edits; only a new search resolves the current boxes.
+- **Hidden or altered values are shown.** When a bound value differs from what its box shows, or contains invisible characters or edge whitespace, the catalog notice adds a line with the exact value in escaped form (`\ufeff`, `\u00a0`, control characters as `\uXXXX`; a literal backslash as `\\`; edge or only whitespace in quotes). It is plain text and display-only; the request uses the raw value.
+- **Explicit release.** A box that already looks empty (for example a bound `"\ufeff"`) cannot be invalidated by clearing it, because clearing an empty box changes nothing. The binding therefore stays active and the notice keeps saying so. *Stop exact match* drops both bindings explicitly; the box text then follows manual trimming.
+
+| Property | Behaviour |
+|---|---|
+| Match | Exact equality on stored `kind` (and `source`), done by the existing `EvidenceQueries.search_events`. Not a client-side filter of a loaded page. |
+| Bounds | The selected time window (at most 7 days), page cap, time budget and audit all apply as for any search. |
+| Index use | With a `source`, the existing `idx_events_source_ts(source, ts)` applies. With *any source*, the window is scanned by `idx_events_ts` and `kind` is filtered row by row: bounded by the window, but **not index-assisted**. A `(kind, ts)` index would be a schema change and is deferred pending approval. |
+| Categories | A category is **not** searchable as a whole. The backend has no multi-kind filter, and the catalog does not fake one by filtering a page. |
+| Side effects | None on stored events. Catalog state is in-memory in the viewer. |
+
+### 9.4 Inspector
+
+The Event Inspector's identity group gains two rows after `kind`:
+
+- **Event type name** — the readable name, or "Unclassified type".
+- **Category (presentation only)**.
+
+The raw `kind`, `source`, provenance, trust and links rows are unchanged. All catalog, status and inspector text is plain text, so untrusted values are never interpreted as markup.

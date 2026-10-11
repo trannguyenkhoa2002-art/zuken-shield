@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import uuid as _uuid
 
+from shield.ui.event_catalog import category_key, category_of, kind_name_key
+
 # Thứ tự các nhóm trong màn hình chi tiết. Cố định, vì bốn nhóm này có mức
 # đáng tin KHÁC HẲN nhau và phải nhìn thấy khác nhau: định danh là sự thật của
 # hệ thống lưu trữ, nguồn gốc là thứ quyết định tin được bao nhiêu, dữ liệu đã
@@ -37,6 +39,15 @@ def evidence_detail_rows(event: dict | None, translate, format_ts) -> list[tuple
         if field == "ts":
             value = format_ts(value) if value else ""
         rows.append((f"evidence.field.{field}", str(value or "—"), "identity"))
+        if field == "kind":
+            # Danh mục (Sprint 2): tên dễ đọc và nhóm — NHÃN TRÌNH BÀY, đi kèm
+            # giá trị `kind` gốc ở dòng trên, không thay nó, không đổi trust.
+            name_key = kind_name_key(event.get("kind"))
+            rows.append(("evidence.field.kind_name",
+                         translate(name_key) if name_key else translate("catalog.kind_unnamed"),
+                         "identity"))
+            rows.append(("evidence.field.category",
+                         translate(category_key(category_of(event.get("kind")))), "identity"))
 
     for field in PROVENANCE_FIELDS:
         value = event.get(field, "")
