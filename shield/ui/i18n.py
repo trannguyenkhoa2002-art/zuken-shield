@@ -2207,6 +2207,71 @@ STRINGS: dict[str, tuple[str, str]] = {
         "{count} event · cửa sổ {window}", "{count} events · {window} window",
     ),
     "evidence.pick_one": ("Chọn một event để xem chi tiết.", "Select an event to see its detail."),
+    # --- tìm kiếm lịch sử: trạng thái kết quả (Sprint 1) ---
+    "evidence.search.idle": ("Chưa tìm kiếm.", "No search yet."),
+    "evidence.search.pending": (
+        "Đang tìm… {rows} event đã nhận.", "Searching… {rows} events received so far.",
+    ),
+    # Trang đầy KHÔNG chứng minh còn kết quả: trang sau có thể rỗng. Không
+    # đếm tổng để biết chắc — nói đúng là "có thể".
+    "evidence.search.more": (
+        "{rows} event · có thể còn kết quả khác. Bấm Trang tiếp để kiểm tra.",
+        "{rows} events · additional results may be available. Select Next page to check.",
+    ),
+    "evidence.search.complete": (
+        "{rows} event · đã hết kết quả trong phạm vi tìm kiếm.",
+        "{rows} events · all results in the search scope are shown.",
+    ),
+    "evidence.search.complete_refs_limited": (
+        "{rows} event tìm được trong {refs_limit} tham chiếu bằng chứng đầu tiên.",
+        "{rows} events found within the first {refs_limit} evidence references.",
+    ),
+    "evidence.search.budget": (
+        "Đã hiện {rows}/{budget} event — đạt giới hạn hiển thị. CÓ THỂ còn kết quả "
+        "khác; hãy thu hẹp thời gian hoặc bộ lọc.",
+        "Showing {rows}/{budget} events — display limit reached. More results MAY "
+        "exist; narrow the time range or filters.",
+    ),
+    "evidence.search.error": (
+        "Tìm kiếm thất bại hoặc bị từ chối: {error}", "Search failed or was refused: {error}",
+    ),
+    "evidence.search.refs_truncated": (
+        "Kết quả KHÔNG ĐẦY ĐỦ: sự việc/cảnh báo này có hơn {refs_limit} tham chiếu "
+        "bằng chứng, chỉ {refs_limit} tham chiếu đầu được tìm. Không có nghĩa là "
+        "nó chỉ có chừng ấy event.",
+        "INCOMPLETE results: this incident/alert has more than {refs_limit} "
+        "evidence references and only the first {refs_limit} were searched. It "
+        "does not mean it has only that many events.",
+    ),
+    "evidence.viewer_paused": (
+        "Luồng trực tiếp đang tạm dừng trong lúc xem kết quả tìm kiếm · {count} event "
+        "trực tiếp không được hiện (giới hạn màn hình, KHÔNG phải mất telemetry).",
+        "Live feed paused while showing search results · {count} live events not "
+        "shown (a viewer limit, NOT telemetry loss).",
+    ),
+    "evidence.compat.uncorrelated_error": (
+        "Cảnh báo tương thích: agent trả về lỗi \"{error}\" cho {cmd} mà không kèm "
+        "request_id (agent cũ?). Không xác định được lỗi thuộc yêu cầu nào nên "
+        "trạng thái ở trên KHÔNG bị đổi; nếu tìm kiếm vẫn đang chờ, hãy tìm lại.",
+        "Compatibility warning: the agent returned error \"{error}\" for {cmd} without "
+        "a request_id (older agent?). It cannot be matched to a request, so the "
+        "status above was NOT changed; if the search is still pending, search again.",
+    ),
+    "evidence.input.invalid": (
+        "Ô {field} không hợp lệ: nhập số nguyên từ 0 đến {max} (chữ số ASCII). "
+        "Tìm kiếm CHƯA được bắt đầu; kết quả đang hiện không đổi.",
+        "Invalid {field}: enter a whole number from 0 to {max} (ASCII digits). "
+        "The search was NOT started; the results shown are unchanged.",
+    ),
+    "evidence.detail.pending": ("Đang tải chi tiết event…", "Loading event detail…"),
+    "evidence.detail.not_sent": (
+        "Không gửi được yêu cầu chi tiết: chưa kết nối tới agent.",
+        "The detail request could not be sent: not connected to the agent.",
+    ),
+    "evidence.detail.failed": (
+        "Không tải được chi tiết event (KHÔNG có nghĩa là event không tồn tại)",
+        "Event detail could not be loaded (this does NOT mean the event does not exist)",
+    ),
     # --- người xem log: trần dòng và tạm dừng ---
     "log.pause": ("Tạm dừng", "Pause"),
     "log.resume": ("Tiếp tục", "Resume"),

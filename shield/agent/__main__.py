@@ -2687,20 +2687,44 @@ async def handle_command(
                     event_id=str(msg.get("event_id", "")),
                     incident_id=str(msg.get("incident_id", "")),
                     alert_id=msg.get("alert_id"),
-                    filters=msg.get("filters") or {},
+                    # Nguyên văn, KHÔNG `or {}`: `[]`, `false`, `0` là bộ lọc
+                    # hỏng và phải bị từ chối, không được thành "không lọc".
+                    filters=msg.get("filters"),
                     limit=msg.get("limit", 100), cursor=str(msg.get("cursor", "")))
         except (ValueError, TypeError, QueryTimeout) as exc:
             # Fail closed: bộ lọc hỏng thì TỪ CHỐI, không âm thầm bỏ qua điều
-            # kiện rồi trả về một trang trông có vẻ đúng.
-            await ipc.send_to(client_id, "command_error", {"cmd": cmd, "error": str(exc)})
+            # kiện rồi trả về một trang trông có vẻ đúng. `request_id` đi kèm để
+            # giao diện biết lỗi này thuộc tìm kiếm NÀO — lỗi của một tìm kiếm
+            # cũ không được phép làm hỏng tìm kiếm đang chạy (trường thêm vào,
+            # client cũ bỏ qua được).
+            await ipc.send_to(client_id, "command_error", {
+                "cmd": cmd, "error": str(exc), "request_id": msg.get("request_id")})
+            return
+        except sqlite3.Error as exc:
+            # Lỗi database (khoá, I/O, câu truy vấn hỏng) là lỗi của LẦN ĐỌC
+            # này, không phải của kết nối. Để nó lan lên vòng đọc IPC thì client
+            # mất kết nối; trả về `command_error` có cấu trúc thay vào đó.
+            logger.warning("expert query %s thất bại: %s", cmd, exc)
+            await ipc.send_to(client_id, "command_error", {
+                "cmd": cmd, "error": "query_failed", "request_id": msg.get("request_id")})
             return
         # Đọc không phải hành động, nhưng nó vẫn là DỮ LIỆU RỜI KHỎI kho. Ghi
         # phạm vi và số dòng — KHÔNG ghi nội dung.
         last = queries.audit.entries[-1] if queries.audit.entries else {}
-        store.add_audit_log(cmd, {"principal": principal,
-                                  "scope": last.get("params", {}),
-                                  "rows": last.get("rows", 0)},
-                            f"{last.get('rows', 0)} dòng trong {last.get('elapsed_s', 0):.3f}s")
+        try:
+            store.add_audit_log(cmd, {"principal": principal,
+                                      "scope": last.get("params", {}),
+                                      "rows": last.get("rows", 0)},
+                                f"{last.get('rows', 0)} dòng trong {last.get('elapsed_s', 0):.3f}s")
+        except sqlite3.Error as exc:
+            # Nhật ký truy vấn là BẮT BUỘC: không ghi được thì không trả dữ
+            # liệu — trả về kết quả lúc này là một lần đọc không có dấu vết.
+            # Chỉ bắt lỗi SQLite (khoá, I/O, đĩa đầy); lỗi lập trình vẫn nổi
+            # lên. Client nhận một mã chung, không thấy câu SQL hay đường dẫn.
+            logger.warning("expert query %s: không ghi được nhật ký truy vấn: %s", cmd, exc)
+            await ipc.send_to(client_id, "command_error", {
+                "cmd": cmd, "error": "audit_failed", "request_id": msg.get("request_id")})
+            return
         payload["request_id"] = msg.get("request_id")
         await ipc.send_to(client_id, cmd + "_result", payload)
 

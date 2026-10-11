@@ -215,7 +215,12 @@ def test_the_ui_reuses_the_existing_evidence_screen():
     """Không dựng màn hình bằng chứng thứ hai."""
     assert "def open_evidence" in UI_SRC
     assert "self.evidence_tab.open_event" in UI_SRC
-    assert '"cmd": "expert_get_event"' in UI_SRC
+    # Yêu cầu chi tiết được dựng ở `evidence_view` (có request_id) và gửi qua
+    # đúng client IPC của tab — vẫn là lệnh `expert_get_event` duy nhất.
+    view_source = pathlib.Path("shield/ui/evidence_view.py").read_text(encoding="utf-8")
+    assert 'DETAIL_COMMAND = "expert_get_event"' in view_source
+    assert '"cmd": DETAIL_COMMAND' in view_source
+    assert "self.client.send_command(self._detail.request(event_id))" in UI_SRC
     assert UI_SRC.count("evidence_detail_rows") >= 1
     # Không có bộ dựng chi tiết bằng chứng thứ hai trong report_view.
     source = pathlib.Path("shield/ui/report_view.py").read_text(encoding="utf-8")

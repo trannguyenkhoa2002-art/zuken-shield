@@ -21,6 +21,7 @@ bao giờ được dùng làm shell command, path, SQL hoặc rule."
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -52,6 +53,20 @@ JSON_FILTERS = {
     "host": "$.host",
     "uid": "$.uid",
 }
+# Trường lọc mang số nguyên trong `data` (pid, cổng, uid). Giá trị gửi lên phải
+# là số nguyên không âm — một chuỗi "abc" so với số trong JSON sẽ không bao giờ
+# khớp, tức là một trang RỖNG trông như "không có gì", thay vì một lỗi.
+INTEGER_FILTERS = frozenset({"pid", "port", "uid"})
+# Miền giá trị của số nguyên gửi lên, kiểm TRƯỚC khi bind vào SQLite. SQLite
+# chỉ nhận số nguyên có dấu 64 bit; vượt trần thì sqlite3 ném OverflowError,
+# lỗi nằm ngoài hợp đồng `command_error`. Từng trường lọc còn hẹp hơn nữa:
+# pid_t là số có dấu 32 bit, cổng TCP/UDP là 16 bit, uid_t là số không dấu
+# 32 bit (4294967295 vẫn hợp lệ: đó là auid "chưa đặt" của auditd).
+SQLITE_INT_MAX = 2**63 - 1
+INTEGER_FILTER_MAX = {"pid": 2**31 - 1, "port": 65535, "uid": 2**32 - 1}
+# Chuỗi số thập phân dài nhất được nhận (2**63 - 1 có 19 chữ số). Chặn độ dài
+# trước `int()`: một chuỗi vạn chữ số không được tới tay bộ chuyển đổi.
+MAX_DECIMAL_DIGITS = 20
 MAX_DEPTH = 3
 
 # Trường event mang từng loại thực thể, cho phần quét gần đây của entity_history.
@@ -416,6 +431,62 @@ class EvidenceQueries:
     # --- tìm event: đường kiểm chứng độc lập cho chuyên gia ---
 
     @staticmethod
+    def _bounded_int(value, name: str, maximum: int = SQLITE_INT_MAX) -> int:
+        """Số nguyên không âm trong [0, maximum], hoặc ValueError.
+
+        Nhận `int` hoặc chuỗi thập phân ASCII (cho phép khoảng trắng hai đầu).
+        `bool` KHÔNG phải số ở đây dù Python coi `True == 1`.
+        """
+        if isinstance(value, bool):
+            raise ValueError(f"giá trị {name!r} phải là số nguyên, không phải true/false")
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if not (text.isascii() and text.isdigit()) or len(text) > MAX_DECIMAL_DIGITS:
+                raise ValueError(f"giá trị {name!r} phải là số nguyên không âm")
+            number = int(text)
+        else:
+            raise ValueError(f"giá trị {name!r} phải là số nguyên không âm")
+        if number < 0 or number > maximum:
+            raise ValueError(f"giá trị {name!r} phải trong khoảng 0..{maximum}")
+        return number
+
+    @classmethod
+    def _validated_filters(cls, filters) -> dict:
+        """Bộ lọc JSON đã kiểm. Hỏng thì ValueError — KHÔNG để lỗi lạ đi xa hơn.
+
+        Trước đây một `filters` là danh sách (không có `.items()`) hoặc một giá
+        trị kiểu dict (sqlite3 không bind được) ném ra lỗi nằm NGOÀI nhánh bắt
+        lỗi của lệnh IPC, và vòng đọc của client chết theo — mất kết nối chỉ vì
+        một bộ lọc sai. Mọi trường hợp hỏng giờ là ValueError, tức là
+        `command_error` có cấu trúc qua đúng hợp đồng IPC đã có.
+
+        Chỉ `None` (thiếu bộ lọc) mới được hiểu là "không lọc". `[]`, `False`,
+        `0`, `""` là bộ chứa SAI, không phải bộ lọc rỗng: hiểu chúng thành `{}`
+        là âm thầm biến một yêu cầu hỏng thành một tìm kiếm không lọc.
+        """
+        if filters is None:
+            return {}
+        if not isinstance(filters, dict):
+            raise ValueError("filters phải là một đối tượng {tên: giá trị}")
+        clean: dict = {}
+        for name, value in filters.items():
+            if not isinstance(name, str) or name not in JSON_FILTERS:
+                raise ValueError(f"trường lọc không được phép: {name!r}")
+            if value is None or (isinstance(value, str) and value == ""):
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"giá trị lọc {name!r} không hợp lệ")
+            if name in INTEGER_FILTERS:
+                clean[name] = cls._bounded_int(value, name, INTEGER_FILTER_MAX[name])
+            else:
+                if not isinstance(value, str):
+                    raise ValueError(f"giá trị lọc {name!r} phải là chuỗi")
+                clean[name] = value
+        return clean
+
+    @staticmethod
     def _parse_cursor(cursor: str) -> tuple[float, int] | None:
         """`"<ts>:<id>"` -> (ts, id). Sai định dạng thì TỪ CHỐI, không bỏ qua.
 
@@ -430,9 +501,14 @@ class EvidenceQueries:
             raise ValueError("cursor không hợp lệ")
         left, right = text.split(":", 1)
         try:
-            return float(left), int(right)
+            ts = float(left)
+            row_id = EvidenceQueries._bounded_int(right, "cursor")
         except ValueError as exc:
             raise ValueError("cursor không hợp lệ") from exc
+        if not math.isfinite(ts):
+            # NaN so với bất cứ gì cũng sai: trang sau sẽ RỖNG, trông như "hết".
+            raise ValueError("cursor không hợp lệ")
+        return ts, row_id
 
     def search_events(self, *, start_time, end_time, kind: str = "", source: str = "",
                       origin: str = "", event_id: str = "", incident_id: str = "",
@@ -478,11 +554,10 @@ class EvidenceQueries:
             # trên cột này. Thiếu nó: 221 ms quét toàn bảng thay vì 0,14 ms.
             where.append("event_id != '' AND event_id = ?")
             params.append(str(event_id))
-        for name, value in (filters or {}).items():
-            if name not in JSON_FILTERS:
-                raise ValueError(f"trường lọc không được phép: {name!r}")
-            if value in (None, ""):
-                continue
+        clean_filters = self._validated_filters(filters)
+        if alert_id is not None:
+            alert_id = self._bounded_int(alert_id, "alert_id")
+        for name, value in clean_filters.items():
             where.append(f"json_extract(data, '{JSON_FILTERS[name]}') = ?")
             params.append(value)
         if after is not None:
@@ -491,13 +566,16 @@ class EvidenceQueries:
 
         scope = {"start_time": start, "end_time": end, "kind": kind, "source": source,
                  "origin": origin, "event_id": event_id, "incident_id": incident_id,
-                 "alert_id": alert_id, "filters": dict(filters or {}),
+                 "alert_id": alert_id, "filters": clean_filters,
                  "limit": capped, "cursor": cursor}
+
+        linked = {"refs_truncated": False}
 
         def run(deadline):
             clauses, values = list(where), list(params)
             if incident_id or alert_id is not None:
-                refs = self._event_refs_for(incident_id, alert_id)
+                refs, truncated = self._event_refs_for(incident_id, alert_id)
+                linked["refs_truncated"] = truncated
                 if not refs:
                     return []
                 placeholders = ",".join("?" * len(refs))
@@ -519,26 +597,36 @@ class EvidenceQueries:
         if len(events) == capped:
             last = events[-1]
             next_cursor = f"{last['ts']}:{last['row_id']}"
-        return {"events": events, "next_cursor": next_cursor, "window_s": window}
+        # `refs_truncated`: incident/alert có NHIỀU HƠN `refs_limit` tham chiếu
+        # bằng chứng, và tìm kiếm này chỉ xét `refs_limit` cái đầu (theo thứ tự
+        # event_id). Kết quả khi đó là KHÔNG ĐẦY ĐỦ — giao diện phải nói ra,
+        # không được hiểu thành "incident chỉ có chừng này event".
+        return {"events": events, "next_cursor": next_cursor, "window_s": window,
+                "refs_truncated": linked["refs_truncated"], "refs_limit": MAX_LIMIT}
 
-    def _event_refs_for(self, incident_id: str, alert_id) -> list[str]:
-        """`event_id` liên quan tới một incident hoặc một alert.
+    def _event_refs_for(self, incident_id: str, alert_id) -> tuple[list[str], bool]:
+        """`event_id` liên quan tới một incident hoặc một alert, và cờ bị cắt.
 
         Cả hai đều tra qua khoá chính đã có — `incident_refs` và `alerts.id` —
-        không có bảng ánh xạ nào mới.
+        không có bảng ánh xạ nào mới. Trần `MAX_LIMIT` giữ nguyên (đó là giới
+        hạn an toàn của câu `IN (...)`); điều mới là nói ra khi trần bị chạm.
+        Đọc `MAX_LIMIT + 1` dòng theo `ref_id` là đủ để biết có bị cắt không,
+        mà không cần một COUNT trên toàn bộ tham chiếu của incident.
         """
         refs: set[str] = set()
         if incident_id:
             refs |= {row[0] for row in self.conn.execute(
-                "SELECT ref_id FROM incident_refs WHERE incident_id=? AND ref_kind='evidence'",
-                (str(incident_id),)).fetchall()}
+                "SELECT ref_id FROM incident_refs WHERE incident_id=? AND ref_kind='evidence' "
+                "ORDER BY ref_id LIMIT ?",
+                (str(incident_id), MAX_LIMIT + 1)).fetchall()}
         if alert_id is not None:
             row = self.conn.execute(
                 "SELECT json_extract(evidence, '$.event_id') FROM alerts WHERE id=?",
                 (int(alert_id),)).fetchone()
             if row and row[0]:
                 refs.add(str(row[0]))
-        return sorted(refs)[:MAX_LIMIT]
+        ordered = sorted(refs)
+        return ordered[:MAX_LIMIT], len(ordered) > MAX_LIMIT
 
     @staticmethod
     def _event_row(row) -> dict:

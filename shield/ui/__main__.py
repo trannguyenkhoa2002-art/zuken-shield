@@ -67,9 +67,19 @@ from shield import __creator__, __display_version__, __version__
 from shield.ui import theme
 from shield.ui.client import SocketClient
 from shield.ui.evidence_view import (
+    DISPLAY_BUDGET,
+    INPUT_INT_MAX,
+    MODE_HISTORY,
+    MODE_LIVE,
+    MODE_PAUSED,
+    SEARCH_RESULT_BUDGET,
+    EvidenceDetailRequest,
+    EvidenceSearchSession,
     event_subject,
     event_summary,
     evidence_detail_rows,
+    is_uncorrelated_error,
+    parse_bounded_int,
 )
 from shield.ui.incident_view import correlation_reason_rows
 from shield.ui import gray_zone_view, workspace_view
@@ -2232,7 +2242,7 @@ class EvidenceTab(QWidget, I18nMixin):
     _f_alert_id: QLineEdit
     _f_event_id: QLineEdit
 
-    MAX_ROWS = 500
+    MAX_ROWS = DISPLAY_BUDGET   # MỘT trần cho bảng, dù trực tiếp hay tìm kiếm
     WINDOWS = (("evidence.window.1h", 3600), ("evidence.window.6h", 6 * 3600),
                ("evidence.window.24h", 86400), ("evidence.window.7d", 7 * 86400))
 
@@ -2241,9 +2251,19 @@ class EvidenceTab(QWidget, I18nMixin):
         self._init_i18n()
         self.client = socket_client
         self.live = True
+        self.mode = MODE_LIVE
         self.evicted = 0
-        self._cursor = ""
+        # Event trực tiếp bị bỏ trong lúc bảng đang hiện kết quả tìm kiếm.
+        self.paused_hidden = 0
+        # Lỗi không mang request_id (agent cũ): (cmd, error) — chỉ để cảnh báo.
+        self.compat_warning: tuple[str, str] | None = None
+        # Ô nhập số không hợp lệ: (tên trường, trần) — tìm kiếm KHÔNG bắt đầu.
+        self.input_error: tuple[str, int] | None = None
         self._rows: list[dict] = []
+        # Tìm kiếm lịch sử: phạm vi đóng băng, request_id, ngân sách dòng —
+        # xem `EvidenceSearchSession`. Bảng dùng chung MỘT trần DISPLAY_BUDGET.
+        self._session = EvidenceSearchSession(budget=SEARCH_RESULT_BUDGET)
+        self._detail = EvidenceDetailRequest()
 
         layout = tab_layout(self)
         title = QLabel()
@@ -2308,8 +2328,19 @@ class EvidenceTab(QWidget, I18nMixin):
 
         self.status_label = QLabel()
         self.status_label.setObjectName("pageDescription")
+        # Hai nhãn này hiện chữ đến từ agent (thông báo lỗi). PlainText: chữ
+        # hiện NGUYÊN VĂN — `<b>`, `<a href>`, `&amp;` không được thành định
+        # dạng hay liên kết. Mặc định AutoText của QLabel sẽ diễn giải chúng.
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        # Dòng phụ: bộ đếm luồng trực tiếp lúc tạm dừng và cảnh báo tương
+        # thích. Tách riêng để KHÔNG BAO GIỜ đè trạng thái tìm kiếm ở trên.
+        self.notice_label = QLabel()
+        self.notice_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
         self.bind(self._refresh_status)
         layout.addWidget(self.status_label)
+        layout.addWidget(self.notice_label)
 
         detail_title = QLabel()
         detail_title.setStyleSheet("font-size: 15px; font-weight: 700; margin-top: 8px;")
@@ -2330,14 +2361,31 @@ class EvidenceTab(QWidget, I18nMixin):
             self.window_combo.setItemText(index, t(key))
 
     def _toggle_live(self, live: bool) -> None:
+        """Chuyển chế độ — xem MODE_* trong `evidence_view`."""
         self.live = bool(live)
+        if self.live:
+            if self.mode == MODE_HISTORY:
+                # Rời kết quả tìm kiếm: huỷ tìm kiếm (trang đang chờ thành cũ)
+                # và xoá bảng. Không trộn dòng lịch sử với dòng trực tiếp.
+                self._session.cancel()
+                self._reset_table()
+                self.evicted = 0
+            self.mode = MODE_LIVE
+        elif self.mode == MODE_LIVE:
+            self.mode = MODE_PAUSED
         self._refresh_status()
 
     def on_event(self, event: dict) -> None:
         """Một event mới từ agent. Bỏ khi đang tắt chế độ trực tiếp — KHÔNG
         xếp hàng: một hàng đợi "để phát lại" là hàng đợi không giới hạn mang
         tên khác."""
-        if not self.live:
+        if self.mode == MODE_HISTORY:
+            # Bảng đang là kết quả tìm kiếm: chỉ đếm, ở dòng phụ. Trạng thái
+            # tìm kiếm (đang chờ, lỗi, KHÔNG ĐẦY ĐỦ, chạm trần) phải còn nguyên.
+            self.paused_hidden += 1
+            self._refresh_notice()
+            return
+        if self.mode == MODE_PAUSED:
             self.evicted += 1
             self._refresh_status()
             return
@@ -2360,45 +2408,121 @@ class EvidenceTab(QWidget, I18nMixin):
                 item.setData(Qt.ItemDataRole.UserRole, event.get("event_id", ""))
             self.table.setItem(row, col, item)
 
+    def _reset_table(self) -> None:
+        """Bảng đổi tập dòng: lựa chọn cũ và chi tiết đang chờ đều hết hiệu lực."""
+        self.table.setRowCount(0)
+        self._rows.clear()
+        self._invalidate_detail()
+
     def _refresh_status(self) -> None:
+        if self.mode == MODE_HISTORY:
+            self._refresh_search_status()
+            return
         self.status_label.setText(t("evidence.viewer_status").format(
             rows=self.table.rowCount(), cap=self.MAX_ROWS, evicted=self.evicted))
+        self.more_btn.setEnabled(False)
+        self._refresh_notice()
+
+    def _refresh_notice(self) -> None:
+        parts = []
+        if self.mode == MODE_HISTORY and self.paused_hidden:
+            parts.append(t("evidence.viewer_paused").format(count=self.paused_hidden))
+        if self.input_error:
+            name, maximum = self.input_error
+            parts.append(t("evidence.input.invalid").format(field=name, max=maximum))
+        if self.compat_warning:
+            cmd, error = self.compat_warning
+            parts.append(t("evidence.compat.uncorrelated_error").format(cmd=cmd, error=error))
+        self.notice_label.setText("\n".join(parts))
 
     # --- tìm kiếm ---
 
     def search(self, *, more: bool = False) -> None:
-        self.live_btn.setChecked(False)
-        window = int(self.window_combo.currentData() or 3600)
-        now_ts = time.time()
-        filters = {}
-        for name in ("pid", "ip", "port"):
-            value = getattr(self, f"_f_{name}").text().strip()
-            if value:
-                filters[name] = int(value) if name in ("pid", "port") and value.isdigit() else value
-        alert_text = self._f_alert_id.text().strip()
-        self.client.send_command({
-            "cmd": "expert_search_events",
-            "start_time": now_ts - window, "end_time": now_ts,
-            "kind": self._f_kind.text().strip(), "source": self._f_source.text().strip(),
-            "origin": self._f_origin.text().strip(),
-            "event_id": self._f_event_id.text().strip(),
-            "incident_id": self._f_incident_id.text().strip(),
-            "alert_id": int(alert_text) if alert_text.isdigit() else None,
-            "filters": filters, "limit": 100,
-            "cursor": self._cursor if more else "",
-        })
-        if not more:
-            self.table.setRowCount(0)
-            self._rows.clear()
+        """Tìm mới (đóng băng phạm vi) hoặc tải trang kế CỦA ĐÚNG phạm vi đó."""
+        if more:
+            request = self._session.next_page() if self.mode == MODE_HISTORY else None
+            if request is None:
+                self._refresh_status()
+                return
+        else:
+            # KIỂM TRƯỚC, ĐỔI SAU: ô số hỏng thì không đổi chế độ, không xoá
+            # bảng, không gửi gì — và không bỏ qua ô đó để chạy một tìm kiếm
+            # không lọc. Chỉ báo lỗi ở dòng phụ.
+            try:
+                filters: dict = {}
+                for name in ("pid", "port"):
+                    number = parse_bounded_int(getattr(self, f"_f_{name}").text(), name)
+                    if number is not None:
+                        filters[name] = number
+                ip_text = self._f_ip.text().strip()
+                if ip_text:
+                    filters["ip"] = ip_text
+                alert_id = parse_bounded_int(self._f_alert_id.text(), "alert_id")
+            except ValueError as exc:
+                name = str(exc)
+                self.input_error = (name, INPUT_INT_MAX[name])
+                self._refresh_notice()
+                return
+            self.input_error = None
+            self.live_btn.setChecked(False)
+            self.mode = MODE_HISTORY
+            self.paused_hidden = 0
+            self.compat_warning = None
+            request = self._session.start(
+                window_s=int(self.window_combo.currentData() or 3600), now=time.time(),
+                kind=self._f_kind.text().strip(), source=self._f_source.text().strip(),
+                origin=self._f_origin.text().strip(),
+                event_id=self._f_event_id.text().strip(),
+                incident_id=self._f_incident_id.text().strip(),
+                alert_id=alert_id,
+                filters=filters)
+            self._reset_table()
+        if not self.client.send_command(request):
+            self._session.send_failed()
+        self._refresh_search_status()
 
     def on_search_result(self, payload: dict) -> None:
-        for event in payload.get("events", []):
+        if self.mode != MODE_HISTORY:
+            return          # bảng không còn là kết quả tìm kiếm
+        accepted = self._session.accept_result(payload)
+        if accepted is None:
+            return          # phản hồi của một tìm kiếm/trang đã cũ — bỏ
+        # Trần cứng của bảng. Phiên tìm kiếm đã giới hạn số dòng nhận; đây là
+        # chốt chặn cuối để bảng không bao giờ vượt DISPLAY_BUDGET.
+        for event in accepted[:max(0, self.MAX_ROWS - self.table.rowCount())]:
             self._insert(event, at_top=False)
-        self._cursor = str(payload.get("next_cursor", ""))
-        self.more_btn.setEnabled(bool(self._cursor))
-        self.status_label.setText(t("evidence.result_count").format(
-            count=self.table.rowCount(),
-            window=f"{int(payload.get('window_s', 0)) // 3600}h"))
+        self._refresh_search_status()
+
+    def owns_error(self, data: dict) -> bool:
+        """Lỗi agent này thuộc tab bằng chứng (đang chờ hoặc đã cũ)?"""
+        request_id = (data or {}).get("request_id")
+        return (self._session.owns(request_id) or self._detail.owns(request_id)
+                or str((data or {}).get("cmd", "")).startswith("expert_"))
+
+    def on_command_error(self, data: dict) -> None:
+        data = data if isinstance(data, dict) else {}
+        if is_uncorrelated_error(data):
+            # Agent cũ: lỗi không có request_id. Không quy được về yêu cầu nào
+            # (một tìm kiếm đã bị thay vẫn có thể trả lỗi muộn), nên KHÔNG huỷ
+            # và KHÔNG đánh dấu thất bại yêu cầu hiện tại — chỉ cảnh báo.
+            self.compat_warning = (str(data.get("cmd") or "?"), str(data.get("error") or "error"))
+            self._refresh_notice()
+            return
+        if self._session.accept_error(data):
+            self._refresh_search_status()
+            return
+        if self._detail.accept_error(data):
+            self._render_detail([("evidence.detail.failed", self._detail.error, "identity")])
+        # Còn lại: lỗi của một yêu cầu đã cũ — không bật hộp thoại cho nó.
+
+    def _refresh_search_status(self) -> None:
+        key, params = self._session.status()
+        text = t(key).format(**params)
+        if self._session.refs_truncated:
+            text += "\n" + t("evidence.search.refs_truncated").format(**params)
+        self.status_label.setText(text)
+        self.more_btn.setEnabled(self.mode == MODE_HISTORY and self._session.can_load_more())
+        self._refresh_notice()
 
     # --- chi tiết ---
 
@@ -2406,14 +2530,46 @@ class EvidenceTab(QWidget, I18nMixin):
         if self.detail.rowCount() == 0:
             self._render_detail([("evidence.pick_one", "", "identity")])
 
-    def _open_selected(self) -> None:
+    def _invalidate_detail(self) -> None:
+        self._detail.invalidate()
+        self._render_detail([("evidence.pick_one", "", "identity")])
+
+    def _request_detail(self, event_id: str) -> None:
+        if self.client.send_command(self._detail.request(event_id)):
+            # Xoá chi tiết cũ ngay: ô chi tiết không được hiện event A dưới
+            # lựa chọn B trong lúc chờ.
+            self._render_detail([("evidence.detail.pending", "", "identity")])
+        else:
+            self._detail.send_failed()
+            self._render_detail([("evidence.detail.not_sent", "", "identity")])
+
+    def _selected_row(self) -> int:
+        """Dòng ĐANG ĐƯỢC CHỌN thật sự, hoặc -1.
+
+        Ô hiện hành (`currentRow`) và vùng chọn là hai thứ khác nhau trong Qt:
+        `clearSelection()` xoá hết vùng chọn nhưng vẫn giữ `currentRow() == 0`.
+        Chỉ một dòng nằm TRONG vùng chọn mới được coi là lựa chọn của người dùng.
+        """
+        selected = {index.row() for index in self.table.selectedIndexes()}
         row = self.table.currentRow()
+        if row in selected:
+            return row
+        if len(selected) == 1:
+            return next(iter(selected))
+        return -1
+
+    def _open_selected(self) -> None:
+        row = self._selected_row()
         if row < 0 or row >= len(self._rows):
+            self._invalidate_detail()       # bỏ chọn: không gửi, không vẽ gì
             return
         event_id = self._rows[row].get("event_id", "")
         if event_id:
-            self.client.send_command({"cmd": "expert_get_event", "event_id": event_id})
+            self._request_detail(event_id)
         else:
+            # Dòng không có event_id: hiện bản cục bộ, và yêu cầu đang chờ
+            # của lựa chọn trước không được phép vẽ đè lên nó.
+            self._detail.invalidate()
             self._render_detail(evidence_detail_rows(self._rows[row], t, fmt_ts))
 
     def open_event(self, event_id: str) -> None:
@@ -2421,9 +2577,12 @@ class EvidenceTab(QWidget, I18nMixin):
         màn hình bằng chứng thứ hai."""
         event_id = str(event_id or "").strip()
         if event_id:
-            self.client.send_command({"cmd": "expert_get_event", "event_id": event_id})
+            self._request_detail(event_id)
 
     def on_event_detail(self, payload: dict) -> None:
+        if not self._detail.accept(payload):
+            return          # chi tiết của một lựa chọn đã cũ — bỏ
+        # `event` rỗng: agent đã tra và KHÔNG có event này ("không tìm thấy").
         self._render_detail(evidence_detail_rows(payload.get("event"), t, fmt_ts))
 
     def _render_detail(self, rows) -> None:
@@ -5713,7 +5872,13 @@ class MainWindow(QMainWindow):
                 self.status.showMessage(t("switch.status_capture_paused"))
 
         elif msg_type == "command_error":
-            QMessageBox.warning(self, t("common.error"), str(msg.get("data", {}).get("error", "Unknown error")))
+            data = msg.get("data", {}) or {}
+            if self.evidence_tab.owns_error(data):
+                # Lỗi của tìm kiếm bằng chứng: tab tự hiện trạng thái, và lỗi
+                # của một yêu cầu đã cũ thì không được bật hộp thoại.
+                self.evidence_tab.on_command_error(data)
+            else:
+                QMessageBox.warning(self, t("common.error"), str(data.get("error", "Unknown error")))
 
     def _handle_baseline_needed(self, data: dict) -> None:
         if self._baseline_prompted:

@@ -295,8 +295,18 @@ def test_the_evidence_tab_reads_only_through_ipc():
     source = (ROOT / "shield" / "ui" / "__main__.py").read_text(encoding="utf-8")
     start = source.index("class EvidenceTab")
     body = source[start:source.index("class ResponseTab")]
-    assert '"cmd": "expert_search_events"' in body
-    assert '"cmd": "expert_get_event"' in body
+    # Sprint 1: yêu cầu được dựng trong `evidence_view` (thuần, kiểm được không
+    # cần Qt) — phạm vi đóng băng + request_id. Tab chỉ GỬI các yêu cầu đó qua
+    # IPC; tên lệnh vẫn đúng hai lệnh đã có.
+    from shield.ui import evidence_view
+
+    assert evidence_view.SEARCH_COMMAND == "expert_search_events"
+    assert evidence_view.DETAIL_COMMAND == "expert_get_event"
+    assert "self.client.send_command(request)" in body
+    assert "self.client.send_command(self._detail.request(event_id))" in body
+    view_source = (ROOT / "shield" / "ui" / "evidence_view.py").read_text(encoding="utf-8")
+    for statement in ("SELECT ", "INSERT ", "sqlite3", ".execute("):
+        assert statement not in view_source
     assert "self.store" not in body, "tab bằng chứng tự mở database"
 
 
