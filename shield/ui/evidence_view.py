@@ -37,7 +37,9 @@ def evidence_detail_rows(event: dict | None, translate, format_ts) -> list[tuple
     for field in IDENTITY_FIELDS:
         value = event.get(field, "")
         if field == "ts":
-            value = format_ts(value) if value else ""
+            # Thời điểm xảy ra: 0 và số âm là thời điểm thật (cột REAL NOT
+            # NULL, không có giá trị canh). Chỉ None/rỗng mới là thiếu.
+            value = format_ts(value) if value is not None and value != "" else ""
         rows.append((f"evidence.field.{field}", str(value or "—"), "identity"))
         if field == "kind":
             # Danh mục (Sprint 2): tên dễ đọc và nhóm — NHÃN TRÌNH BÀY, đi kèm
@@ -52,6 +54,7 @@ def evidence_detail_rows(event: dict | None, translate, format_ts) -> list[tuple
     for field in PROVENANCE_FIELDS:
         value = event.get(field, "")
         if field == "ts_ingested":
+            # Quy ước có sẵn: 0 = hàng cũ, không ghi lại thời điểm nhận.
             value = format_ts(value) if value else ""
         rows.append((f"evidence.field.{field}", str(value or "—"), "provenance"))
 

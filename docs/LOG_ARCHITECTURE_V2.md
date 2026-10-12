@@ -202,3 +202,76 @@ The Event Inspector's identity group gains two rows after `kind`:
 - **Category (presentation only)**.
 
 The raw `kind`, `source`, provenance, trust and links rows are unchanged. All catalog, status and inspector text is plain text, so untrusted values are never interpreted as markup.
+
+## 10. Investigation timeline (Sprint 3)
+
+Status: **Sprint 3 contract (development).** A chronological view of a **bounded** set of stored events, inside the existing Evidence tab (`InvestigationTimelinePanel`, logic in the Qt-free `shield/ui/timeline_view.py`). It adds **no** IPC command, query shape, schema change, index, COUNT, store or Event Inspector: rows come from `expert_search_events`, and selecting a row opens the existing Event Inspector through `expert_get_event`.
+
+### 10.1 What existed, and the gap
+
+| Existing | What it does | Why it is not this timeline |
+|---|---|---|
+| Evidence Explorer (§2–§9) | Filtered search, incident-ID filter, newest first | No chronological order; no per-row link marking; ingestion time not shown |
+| Event Inspector | One event with its `alert_ids` / `incident_ids` | One event at a time |
+| Incidents tab, grouped-alert double-click | Lists alerts (not events) for a subject | Alerts only; no evidence |
+| Live Workspace replay | History of a log group's filter | No incident linkage |
+| `EvidenceQueries.get_entity_timeline` / `entity_history` | Graph edges or entity evidence (model/report path) | Not exposed to this UI; entity- not incident-scoped |
+
+### 10.2 Timestamps and time zone
+
+- **Event time** is `ts`: when the event happened, as reported by its collector. It is POSIX seconds (UTC-based). A probe's events carry the probe's clock; Shield does not correct skew.
+- **Received by Shield** is `ts_ingested`: when Shield accepted the event. Legacy rows store `0`, shown as *not recorded*. The two are shown side by side and never merged; a difference is shown, not interpreted.
+- Both are displayed in **this computer's local time zone**, with milliseconds and the UTC offset in force at that instant (for example `2026-10-12 08:59:02.123 +11:00`), so DST changes stay unambiguous.
+- **Millisecond policy:** the whole timestamp is rounded to the nearest millisecond (half up) **before** calendar conversion, so `…40.9996` displays as `…41.000` in the next second, and the date, time, milliseconds and UTC offset all describe the same displayed instant. The display is within 0.5 ms of the stored value; no sub-millisecond precision or ordering is claimed. Ordering always uses the stored value, never the display.
+- **Field-specific missing values (S3-RR1).** `events.ts` and `incidents.first_seen` / `last_seen` are `REAL NOT NULL` with no sentinel, so **0 and negative values are real instants** (1970-01-01 00:00:00 UTC, and before 1970). They are displayed, sorted by their signed value, and accepted as incident-window endpoints. Only `ts_ingested` has a "0 = not recorded" convention: a legacy `DEFAULT 0` column, filled in by `Event` when zero. So `ts_ingested = 0` shows *not recorded*, while an event that occurred at epoch 0 shows `1970-01-01 …`.
+- **Usable range:** finite signed values in `[-62135596800, 253402300799]` (0001-01-01 to 9999-12-31 UTC) that the platform calendar converts. Missing (`None` or empty) is shown as *time unavailable*. NaN, infinity, values beyond the range, huge integers, booleans and non-numeric values are shown as *invalid time value*. No replacement time is invented and the stored value is not changed. Such rows keep their event ID, source, kind and Inspector access, and sort last.
+- **Negative rounding** follows the same rule, half up (towards +∞): `-0.25` is `1969-12-31 23:59:59.750 UTC`.
+- **Event Inspector.** Both times in the existing Inspector use the same safe formatter (full date, milliseconds, offset of the displayed instant), with the same field-specific missing rules. An unusable value shows *invalid time value* and never raises, both for agent replies and for the local view of a row without an event ID.
+- **Explorer table (S3-R2-QA1).** The *Time* column of the explorer table (search results and live events) uses the same safe formatter and occurrence-time rules: zero and negative values are real instants, a missing value is *time unavailable* (never 1970 or the current clock), and an unusable value is *invalid time value*. A row's cells are computed before the row is added, so one event cannot leave a half-inserted row, interrupt the rest of a reply, or leave the search status stale. The labels follow a language switch. Other tabs keep their existing short time format.
+- An incident whose stored `first_seen` / `last_seen` (or the padded window) is not usable is **refused** with a visible message: no request is sent, and no window is guessed. The same applies to *events around* a row whose event time is not usable.
+
+### 10.3 Ordering
+
+Ascending by `(ts, row_id, event_id)`. `row_id` is storage order. Rows with an identical `ts` are marked *(= same time)*: their relative order is storage order and **does not show which happened first**. Rows without a usable `ts` sort last.
+
+### 10.4 Relationships (what a row's position means)
+
+| Label | Meaning | Basis |
+|---|---|---|
+| **Referenced by incident X** (bold) | The incident has a stored evidence reference to this event | `incident_refs` via the existing incident-filtered search |
+| **Starting event** | The event the user started from | User choice |
+| *Near in time — reference not checked* | A nearby event that the incident-filtered search did **not** return. Whether the incident references it is **not known** | — |
+| *Near in time only — no relationship shown* | Around a single event; no incident is being checked | — |
+
+**No negative label (S3-R1).** The timeline never states that an incident does *not* reference an event. The referenced-events result is the set of rows returned by an earlier query; a genuine reference can be added afterwards (new evidence, or an existing event newly attached to the incident), and completion or non-truncation of that query does not freeze the reference set. Absence from a returned result is therefore never treated as absence from `incident_refs`. A positive label is kept once a query result has established it.
+
+Closeness in time is **never** presented as a relationship or cause. No relationship, missing event, cause, risk or severity is inferred; no risk score is generated. Alert IDs and incident IDs per event stay in the Event Inspector, where `expert_get_event` already provides them.
+
+### 10.5 Scope, bounds and completeness
+
+- **Incident timeline** (from the Incidents tab, or from the Inspector's incident list):
+  - **Window:** `[first_seen − 1 h, last_seen + 1 h]` from the stored incident record. It is capped at the 7-day search limit, keeping the most recent 7 days and showing *INCOMPLETE*. The UI always states that referenced events outside the window are not shown.
+  - **Request:** one request with `incident_id`, limit 500.
+  - **Truncation:** if the incident has more than 500 evidence references, the existing `refs_truncated` flag is shown as *INCOMPLETE*. If the 500-row budget is reached with more available, that is shown too.
+  - **No record:** without a stored incident record (no timestamps), the timeline is refused with a message. No window is guessed.
+- **Events around a row or event** (user click only):
+  - **Window:** a chosen ±1 min / ±5 min / ±15 min / ±1 h window around the row's event time, with no other filter.
+  - **Budget:** the page and budget are what remains of the **500-row** display budget. When it is exhausted the request is refused.
+  - **More pages:** further pages are explicit (*Load more nearby events*). They use the existing frozen scope and cursor, and a partial result says so.
+- **Nothing automatic.** Selecting a row only opens the Inspector, which was already the explorer's behaviour. No search runs automatically on selection or on new live events.
+- **Inspector request lifetime (S3-R2).** A detail request started from a timeline row belongs to that selection. Opening another incident, switching to an around-event timeline, clearing the timeline, a refused opening, deselecting, or selecting a row without an event ID invalidates it through the existing `EvidenceDetailRequest`: a late success or error is ignored by `request_id`, and the Inspector returns to empty. No extra request is sent to do this. Detail opened from the explorer table or from another screen (`open_event`) is not affected. When the user opens a timeline from the Inspector's own buttons, the completed detail they clicked from is kept.
+- **Existing Sprint 1 protections apply unchanged** through `EvidenceSearchSession`: frozen scope, per-request `request_id`, stale replies and errors ignored, mandatory query audit and redaction in `EvidenceQueries`.
+- **The timeline's own sessions are separate.** The main explorer table, its filters and the Dynamic Event Catalog's exact Kind/Source bindings (§9.3) are untouched by timeline requests.
+- **No global claims.** No claim of global incident completeness, database snapshot consistency or causal reconstruction is made. Pagination is not a snapshot (§3).
+
+### 10.6 Row content
+
+Each row shows:
+- **times:** event time and received time;
+- **relationship;**
+- **type:** the readable type name next to the raw `kind`, so unknown kinds show *Unclassified type*;
+- **source;**
+- **event ID:** the original `event_id`;
+- **raw evidence:** whether the raw line is *retained* or *not retained*. The content itself, already redacted at creation, is in the Inspector.
+
+All text is plain (table items and a `PlainText` status label); identifiers are never interpreted as markup. Control characters in kind and source are shown as `?`, as in §9.2. Labels are English and Vietnamese.

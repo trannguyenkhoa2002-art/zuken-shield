@@ -2311,6 +2311,90 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Exact {field} in use (hidden characters shown as \\u…): {value}",
     ),
     "catalog.release_exact": ("Bỏ khớp chính xác", "Stop exact match"),
+    # --- Dòng thời gian điều tra (Sprint 3, docs/LOG_ARCHITECTURE_V2.md §10) ---
+    "timeline.title": ("Dòng thời gian điều tra", "Investigation timeline"),
+    "timeline.window.60": ("±1 phút", "±1 minute"),
+    "timeline.window.300": ("±5 phút", "±5 minutes"),
+    "timeline.window.900": ("±15 phút", "±15 minutes"),
+    "timeline.window.3600": ("±1 giờ", "±1 hour"),
+    "timeline.add_nearby": ("Thêm event quanh dòng đã chọn", "Add events around selected"),
+    "timeline.more_nearby": ("Tải thêm event xung quanh", "Load more nearby events"),
+    "timeline.clear": ("Xoá dòng thời gian", "Clear timeline"),
+    "timeline.open_incident": ("Mở dòng thời gian của sự cố", "Open incident timeline"),
+    "timeline.open_around": ("Xem event quanh event này", "Show events around this event"),
+    "timeline.col.time": ("Thời điểm event (giờ máy này)", "Event time (this computer's time)"),
+    "timeline.col.ingested": ("Shield nhận lúc", "Received by Shield"),
+    "timeline.col.relation": ("Quan hệ", "Relationship"),
+    "timeline.col.type": ("Loại event", "Event type"),
+    "timeline.col.source": ("Nguồn", "Source"),
+    "timeline.col.event_id": ("Mã event", "Event ID"),
+    "timeline.col.raw": ("Dòng gốc", "Raw evidence"),
+    "timeline.link.incident": (
+        "● Có tham chiếu: sự cố {incident}", "● Referenced by incident {incident}"),
+    "timeline.link.anchor": ("◆ Event bắt đầu", "◆ Starting event"),
+    "timeline.link.unknown": (
+        "○ Gần về thời gian — chưa kiểm được tham chiếu",
+        "○ Near in time — reference not checked"),
+    "timeline.link.time_only": (
+        "○ Chỉ gần về thời gian — không nêu quan hệ nào",
+        "○ Near in time only — no relationship shown"),
+    "timeline.tie_marker": ("(= cùng giờ)", "(= same time)"),
+    "timeline.ingested.none": ("không ghi lại", "not recorded"),
+    "timeline.time.missing": ("không có thời điểm", "time unavailable"),
+    "timeline.time.invalid": (
+        "thời điểm không hợp lệ (không hiển thị được)", "invalid time value (cannot be displayed)"),
+    "timeline.raw.retained": ("có giữ", "retained"),
+    "timeline.raw.not_retained": ("không giữ", "not retained"),
+    "timeline.status.idle": (
+        "Chưa có dòng thời gian. Mở từ một sự cố (tab Sự cố) hoặc từ Event Inspector.",
+        "No timeline yet. Open one from an incident (Incidents tab) or from the Event Inspector."),
+    "timeline.status.loading": ("Đang tải event có tham chiếu…", "Loading referenced events…"),
+    "timeline.status.loading_nearby": ("Đang tải event xung quanh…", "Loading nearby events…"),
+    "timeline.status.error": ("Không tải được: {error}", "Could not load: {error}"),
+    "timeline.status.no_linked": (
+        "Không có event nào được tham chiếu trong cửa sổ này.",
+        "No referenced events in this window."),
+    "timeline.status.linked": (
+        "{count} event có tham chiếu của sự cố.", "{count} events referenced by the incident."),
+    "timeline.scope.incident": (
+        "Sự cố {incident}: event có tham chiếu bằng chứng đã lưu, từ {start} đến {end}.",
+        "Incident {incident}: events with a stored evidence reference, from {start} to {end}."),
+    "timeline.scope.outside_window": (
+        "Event có tham chiếu nằm ngoài cửa sổ này không được hiện.",
+        "Referenced events outside this window are not shown."),
+    "timeline.scope.event": (
+        "Quanh event {event}. Không xét sự cố nào.",
+        "Around event {event}. No incident is being checked."),
+    "timeline.scope.nearby": (
+        "Event xung quanh: mọi event từ {start} đến {end} (tối đa phần còn lại của ngân sách).",
+        "Nearby events: all events from {start} to {end} (up to the remaining budget)."),
+    "timeline.incomplete.refs": (
+        "KHÔNG ĐẦY ĐỦ: sự cố có hơn {limit} tham chiếu; chỉ {limit} cái đầu (theo mã event) được xét.",
+        "INCOMPLETE: the incident has more than {limit} references; only the first {limit} (by event ID) were checked."),
+    "timeline.incomplete.budget": (
+        "KHÔNG ĐẦY ĐỦ: đạt trần {budget} dòng; có thể còn event có tham chiếu.",
+        "INCOMPLETE: reached the {budget}-row limit; more referenced events may exist."),
+    "timeline.incomplete.window": (
+        "KHÔNG ĐẦY ĐỦ: sự cố kéo dài hơn 7 ngày; chỉ xét 7 ngày cuối.",
+        "INCOMPLETE: the incident spans more than 7 days; only the last 7 days were checked."),
+    "timeline.incomplete.nearby": (
+        "Đã hiện {rows} event xung quanh (mới nhất trước); có thể còn nữa.",
+        "Showing {rows} nearby events (newest first); more may exist."),
+    "timeline.note.ties": (
+        "(= cùng giờ): cùng thời điểm ghi nhận với dòng trên; thứ tự giữa chúng là thứ tự lưu, không cho biết cái nào xảy ra trước.",
+        "(= same time): same recorded time as the row above; their order is storage order and does not show which happened first."),
+    "timeline.note.not_causal": (
+        "Gần nhau về thời gian không có nghĩa là liên quan hay gây ra nhau. Chỉ \"Có tham chiếu\" là quan hệ đã lưu.",
+        "Being close in time does not mean events are related or caused each other. Only \"Referenced by\" is a stored relationship."),
+    "timeline.refused.no_target": ("Hãy mở một dòng thời gian trước.", "Open a timeline first."),
+    "timeline.refused.pending": ("Đang chờ một yêu cầu; thử lại sau.", "A request is still pending; try again shortly."),
+    "timeline.refused.budget": (
+        "Dòng thời gian đã đủ {budget} dòng; không thêm event.",
+        "The timeline already holds {budget} rows; no events added."),
+    "timeline.refused.no_time": (
+        "Không có mốc thời gian hợp lệ để dựng dòng thời gian.",
+        "No valid timestamp to build a timeline from."),
+    "timeline.refused.no_selection": ("Hãy chọn một dòng trước.", "Select a row first."),
     "catalog.cat.authentication": ("Xác thực", "Authentication"),
     "catalog.cat.network": ("Mạng", "Network"),
     "catalog.cat.devices": ("Thiết bị và USB", "Devices and USB"),

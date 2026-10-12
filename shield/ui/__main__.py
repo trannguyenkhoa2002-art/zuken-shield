@@ -19,6 +19,7 @@ import re
 import sys
 import sqlite3
 import time
+from collections.abc import Callable
 from xml.sax.saxutils import escape
 from pathlib import Path
 
@@ -93,6 +94,17 @@ from shield.ui.evidence_view import (
     parse_bounded_int,
 )
 from shield.ui.incident_view import correlation_reason_rows
+from shield.ui.timeline_view import (
+    LINK_ANCHOR,
+    LINK_INCIDENT,
+    NEARBY_WINDOWS,
+    TIME_MISSING,
+    TIME_OK,
+    TimelineModel,
+    format_time,
+    incident_window,
+    time_state,
+)
 from shield.ui import gray_zone_view, workspace_view
 from shield.security.workspace import MAX_TABS, Workspace, WorkspaceFilter
 from shield.security.gray_zone import GrayZoneStore
@@ -130,6 +142,26 @@ DAY_KEYS = ["day.mon", "day.tue", "day.wed", "day.thu", "day.fri", "day.sat", "d
 
 def fmt_ts(ts: float) -> str:
     return time.strftime("%H:%M:%S %d/%m", time.localtime(ts))
+
+
+def fmt_detail_ts(ts) -> str:
+    """Mốc thời gian trong Event Inspector (S3-RR2): ngày giờ đầy đủ, mili-giây
+    và độ lệch UTC của chính thời điểm hiển thị — như dòng thời gian. Giá trị
+    không đổi được sang lịch hiện nhãn "không hợp lệ" thay vì ném lỗi; không
+    có giờ nào được đoán thay. Việc trường nào "thiếu" do `evidence_detail_rows`
+    quyết định theo quy ước của từng trường."""
+    text = format_time(ts)
+    return text if text is not None else t("timeline.time.invalid")
+
+
+def fmt_event_time(value, missing_key: str, *, zero_is_missing: bool = False) -> str:
+    """Mốc hiển thị, hoặc nhãn rõ ràng: thiếu / không hợp lệ. Không bao giờ
+    đoán một giờ thay thế, và không sửa giá trị gốc của event. Dùng chung cho
+    dòng thời gian và cột "Thời gian" của bảng Log Explorer (S3-R2-QA1)."""
+    state = time_state(value, zero_is_missing=zero_is_missing)
+    if state == TIME_OK:
+        return format_time(value) or t("timeline.time.invalid")
+    return t(missing_key) if state == TIME_MISSING else t("timeline.time.invalid")
 
 
 def _scrollable(widget: QWidget) -> QScrollArea:
@@ -310,6 +342,11 @@ class IncidentsTab(QWidget, I18nMixin):
         self.bind(lambda: incident_state_btn.setText(t("incidents.set_state")))
         incident_state_btn.clicked.connect(self._set_incident_state)
         incident_action_row.addWidget(incident_state_btn)
+        incident_timeline_btn = QPushButton()
+        self.bind(lambda: incident_timeline_btn.setText(t("timeline.open_incident")))
+        incident_timeline_btn.clicked.connect(self._open_timeline)
+        incident_action_row.addWidget(incident_timeline_btn)
+        self.incident_timeline_btn = incident_timeline_btn
         incident_action_row.addStretch(1)
         layout.addLayout(incident_action_row)
 
@@ -509,6 +546,18 @@ class IncidentsTab(QWidget, I18nMixin):
             return ""
         item = self.incident_table.item(row, 0)
         return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+
+    def _open_timeline(self) -> None:
+        """Mở dòng thời gian bằng chứng của incident đang chọn — trong tab
+        Bằng chứng ĐÃ CÓ. Mốc thời gian lấy từ bản ghi incident đã lưu."""
+        incident_id = self._selected_incident_id()
+        if not incident_id:
+            QMessageBox.information(self, t("nav.incidents"), t("incidents.pick_one"))
+            return
+        record = self.store.incident(incident_id) or {}
+        opener = getattr(self.window(), "open_incident_timeline", None)
+        if opener is not None:
+            opener(incident_id, record.get("first_seen"), record.get("last_seen"))
 
     def _toggle_ai_explanation(self, enabled: bool) -> None:
         self.client.send_command({"cmd": "set_ai_explanation", "enabled": bool(enabled)})
@@ -2222,6 +2271,259 @@ class LogTab(QWidget, I18nMixin):
             item.setText(t(kind_key) if kind_key in STRINGS else str(kind))
 
 
+# Ai đã mở chi tiết trong Event Inspector (xem `EvidenceTab._release_timeline_detail`).
+DETAIL_OWNER_TAB = "tab"
+DETAIL_OWNER_TIMELINE = "timeline"
+DETAIL_OWNER_INSPECTOR = "inspector"
+
+
+class InvestigationTimelinePanel(QWidget):
+    """Dòng thời gian điều tra (Sprint 3, docs/LOG_ARCHITECTURE_V2.md §10).
+
+    Nằm TRONG tab Bằng chứng và dùng chung Event Inspector của tab đó: chọn
+    một dòng là mở đúng chi tiết event đã có, không có màn hình bằng chứng
+    thứ hai. Dữ liệu đến qua `expert_search_events` — xem `TimelineModel`.
+    Không tự tìm gì khi người dùng chỉ chọn một dòng: tìm event xung quanh
+    luôn là một cú bấm.
+    """
+
+    COLUMNS = ("timeline.col.time", "timeline.col.ingested", "timeline.col.relation",
+               "timeline.col.type", "timeline.col.source", "timeline.col.event_id",
+               "timeline.col.raw")
+
+    def __init__(self, client: SocketClient, open_event, release_detail=None,
+                 show_local=None) -> None:
+        super().__init__()
+        self.client = client
+        self._open_event = open_event
+        # Ý định xem chi tiết từ dòng thời gian đã hết (đổi ngữ cảnh, xoá, bỏ
+        # chọn, dòng không có mã): EvidenceTab vô hiệu yêu cầu Inspector đang
+        # chờ của dòng thời gian — KHÔNG gửi yêu cầu mới nào (S3-R2).
+        self._release_detail = release_detail or (lambda: None)
+        self._show_local = show_local
+        self.model = TimelineModel()
+        self._shown: list[dict] = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 0)
+        self.title = QLabel()
+        self.title.setStyleSheet("font-size: 15px; font-weight: 700;")
+        layout.addWidget(self.title)
+        controls = row_layout()
+        self.window_combo = QComboBox()
+        for seconds in NEARBY_WINDOWS:
+            self.window_combo.addItem("", seconds)
+        self.window_combo.setCurrentIndex(1)
+        controls.addWidget(self.window_combo)
+        self.nearby_btn = QPushButton()
+        self.nearby_btn.clicked.connect(self.add_nearby)
+        controls.addWidget(self.nearby_btn)
+        self.more_btn = QPushButton()
+        self.more_btn.clicked.connect(self.more_nearby)
+        controls.addWidget(self.more_btn)
+        self.clear_btn = QPushButton()
+        self.clear_btn.clicked.connect(self.clear)
+        controls.addWidget(self.clear_btn)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        # Chữ ở đây có thể mang mã incident/event do agent gửi: PlainText.
+        self.status_label = QLabel()
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        layout.addWidget(self.status_label)
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        layout.addWidget(self.table, 1)
+        self.retranslate()
+
+    # --- dịch ---
+
+    def retranslate(self) -> None:
+        self.title.setText(t("timeline.title"))
+        for index, seconds in enumerate(NEARBY_WINDOWS):
+            self.window_combo.setItemText(index, t(f"timeline.window.{seconds}"))
+        self.nearby_btn.setText(t("timeline.add_nearby"))
+        self.more_btn.setText(t("timeline.more_nearby"))
+        self.clear_btn.setText(t("timeline.clear"))
+        self.table.setHorizontalHeaderLabels([t(key) for key in self.COLUMNS])
+        self._render()
+
+    # --- mở ---
+
+    def open_incident(self, incident_id: str, first_seen, last_seen) -> bool:
+        # Ngữ cảnh cũ hết hiệu lực dù yêu cầu mới được nhận hay bị từ chối.
+        self._release_detail()
+        try:
+            start, end, capped = incident_window(first_seen, last_seen)
+        except ValueError:
+            self._refuse_opening()
+            return False
+        self._send(self.model.open_incident(str(incident_id), start, end, capped=capped))
+        return True
+
+    def open_around(self, event: dict) -> bool:
+        self._release_detail()
+        try:
+            request = self.model.open_event(event, self._half_width())
+        except ValueError:
+            self._refuse_opening()
+            return False
+        self._send(request)
+        return True
+
+    def _refuse_opening(self) -> None:
+        """Mốc thời gian không dùng được: không gửi gì, không để lại trạng thái
+        chờ hay dòng của ngữ cảnh cũ — chỉ một lời từ chối rõ ràng."""
+        self.model.clear()
+        self.model.notice = "timeline.refused.no_time"
+        self._render()
+
+    def add_nearby(self) -> None:
+        anchor = self._selected_event() or self.model.anchor
+        if anchor is None:
+            self.model.notice = "timeline.refused.no_selection"
+            self._render()
+            return
+        try:
+            request = self.model.add_nearby(anchor, self._half_width())
+        except ValueError:
+            self.model.notice = "timeline.refused.no_time"
+            request = None
+        self._send(request)
+
+    def more_nearby(self) -> None:
+        self._send(self.model.more_nearby())
+
+    def clear(self) -> None:
+        self._release_detail()
+        self.model.clear()
+        self._render()
+
+    def _half_width(self) -> float:
+        return float(self.window_combo.currentData() or NEARBY_WINDOWS[1])
+
+    def _send(self, request: dict | None) -> None:
+        if request is not None and not self.client.send_command(request):
+            self.model.send_failed(request)
+        self._render()
+
+    # --- phản hồi ---
+
+    def owns(self, request_id) -> bool:
+        return self.model.owns(request_id)
+
+    def on_search_result(self, payload: dict) -> bool:
+        if not self.model.accept_result(payload):
+            return False
+        self._render()
+        return True
+
+    def on_command_error(self, payload: dict) -> bool:
+        if not self.model.accept_error(payload):
+            return False
+        self._render()
+        return True
+
+    # --- vẽ ---
+
+    def _selected_event(self) -> dict | None:
+        rows = {index.row() for index in self.table.selectedIndexes()}
+        if len(rows) != 1:
+            return None
+        row = next(iter(rows))
+        return self._shown[row] if 0 <= row < len(self._shown) else None
+
+    def _selection_changed(self) -> None:
+        event = self._selected_event()
+        self._refresh_buttons()
+        if event is not None and event.get("event_id"):
+            self._open_event(str(event["event_id"]))
+            return
+        # Bỏ chọn, hoặc dòng không có mã event: yêu cầu đang chờ của lựa chọn
+        # trước là cũ. Dòng không mã thì hiện bản cục bộ, như bảng khám phá.
+        self._release_detail()
+        if event is not None and self._show_local is not None:
+            self._show_local(event)
+
+    def _refresh_buttons(self) -> None:
+        model = self.model
+        busy = model.linked.pending or model.nearby.pending
+        has_anchor = self._selected_event() is not None or model.anchor is not None
+        self.nearby_btn.setEnabled(model.target != "none" and has_anchor and not busy)
+        self.more_btn.setEnabled(model.nearby.can_load_more()
+                                 and model.row_count() < DISPLAY_BUDGET)
+        self.clear_btn.setEnabled(model.target != "none")
+
+    def _relation_text(self, link: str) -> str:
+        return t(f"timeline.link.{link}").format(incident=self.model.incident_id)
+
+    _time_text = staticmethod(fmt_event_time)
+
+    def _render(self) -> None:
+        selected = self._selected_event()
+        keep = (selected or {}).get("event_id")
+        lines = [t(key).format(**params) for key, params in self.model.status_lines()]
+        self.status_label.setText("\n".join(lines))
+        entries = self.model.entries()
+        self.table.blockSignals(True)
+        try:
+            self._fill_table(entries, keep)
+        finally:
+            # Tín hiệu chọn dòng PHẢI được bật lại kể cả khi vẽ lỗi, nếu không
+            # bảng còn đó nhưng chọn dòng không còn mở Inspector.
+            self.table.blockSignals(False)
+        self._refresh_buttons()
+
+    def _fill_table(self, entries, keep) -> None:
+        self.table.setRowCount(0)
+        self._shown = []
+        reselect = -1
+        for event, link, tie in entries:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self._shown.append(event)
+            kind = event.get("kind", "")
+            name_key = kind_name_key(kind)
+            name = t(name_key) if name_key else t("catalog.kind_unnamed")
+            when = self._time_text(event.get("ts"), "timeline.time.missing")
+            values = [
+                when + (" " + t("timeline.tie_marker") if tie else ""),
+                self._time_text(event.get("ts_ingested"), "timeline.ingested.none",
+                                zero_is_missing=True),     # chỉ trường này có quy ước 0
+                self._relation_text(link),
+                f"{name} — {display_value(kind)}",
+                display_value(event.get("source", "")),
+                str(event.get("event_id") or "—"),
+                t("timeline.raw.retained") if event.get("raw_retained")
+                else t("timeline.raw.not_retained"),
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if col == 2:
+                    if link == LINK_INCIDENT:
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                        item.setForeground(QColor(theme.ACCENT))
+                    elif link == LINK_ANCHOR:
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                        item.setForeground(QColor(theme.SEVERITY_COLOR["warning"]))
+                    else:
+                        item.setForeground(QColor(theme.TEXT_DIM))
+                    item.setData(Qt.ItemDataRole.UserRole, link)
+                self.table.setItem(row, col, item)
+            if keep and event.get("event_id") == keep:
+                reselect = row
+        if reselect >= 0:
+            self.table.selectRow(reselect)
+
+
 class EvidenceTab(QWidget, I18nMixin):
     """Đường kiểm chứng độc lập cho chuyên gia.
 
@@ -2374,6 +2676,10 @@ class EvidenceTab(QWidget, I18nMixin):
             t("evidence.col_time"), t("evidence.col_kind"), t("evidence.col_source"),
             t("evidence.col_subject"), t("evidence.col_summary")]))
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        # Cột thời gian dùng định dạng đầy đủ của dòng thời gian (có năm, mili-giây, độ lệch).
+        self.table.setColumnWidth(0, self.table.fontMetrics().horizontalAdvance(
+            "0000-00-00 00:00:00.000 +00:00") + 24)
+        self.bind(self._retranslate_time_cells)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.itemSelectionChanged.connect(self._open_selected)
         layout.addWidget(self.table, 2)
@@ -2394,6 +2700,22 @@ class EvidenceTab(QWidget, I18nMixin):
         layout.addWidget(self.status_label)
         layout.addWidget(self.notice_label)
 
+        # Dòng thời gian điều tra (Sprint 3). Dùng CHUNG Event Inspector bên
+        # dưới: chọn một dòng là mở chi tiết qua đúng `_request_detail`.
+        # MainWindow gắn `store.incident` vào đây (đọc bản ghi incident đã lưu).
+        self.incident_lookup: Callable[[str], dict | None] | None = None
+        self._detail_event: dict | None = None
+        # Ai đã yêu cầu chi tiết đang chờ/đang hiện: chỉ của dòng thời gian mới
+        # bị dòng thời gian vô hiệu (S3-R2); bảng khám phá và `open_event` từ
+        # màn hình khác giữ nguyên hành vi cũ.
+        self._detail_owner = ""
+        self.timeline = InvestigationTimelinePanel(
+            self.client, lambda event_id: self._request_detail(event_id, owner=DETAIL_OWNER_TIMELINE),
+            release_detail=self._release_timeline_detail,
+            show_local=self._show_timeline_local)
+        self.bind(self.timeline.retranslate)
+        layout.addWidget(self.timeline, 2)
+
         detail_title = QLabel()
         detail_title.setStyleSheet("font-size: 15px; font-weight: 700; margin-top: 8px;")
         self.bind(lambda: detail_title.setText(t("evidence.detail_title")))
@@ -2405,6 +2727,22 @@ class EvidenceTab(QWidget, I18nMixin):
         self.detail.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self.detail, 1)
         self.bind(self._render_detail_placeholder)
+        # Từ Event Inspector sang dòng thời gian: CHỈ khi người dùng bấm.
+        inspector_row = row_layout()
+        self.inspector_incident_combo = QComboBox()
+        self.inspector_incident_combo.setMinimumContentsLength(24)
+        inspector_row.addWidget(self.inspector_incident_combo)
+        self.inspector_incident_btn = QPushButton()
+        self.inspector_incident_btn.clicked.connect(self._timeline_for_detail_incident)
+        inspector_row.addWidget(self.inspector_incident_btn)
+        self.inspector_around_btn = QPushButton()
+        self.inspector_around_btn.clicked.connect(self._timeline_around_detail_event)
+        inspector_row.addWidget(self.inspector_around_btn)
+        inspector_row.addStretch(1)
+        layout.addLayout(inspector_row)
+        self.bind(lambda: self.inspector_incident_btn.setText(t("timeline.open_incident")))
+        self.bind(lambda: self.inspector_around_btn.setText(t("timeline.open_around")))
+        self._refresh_inspector_actions()
 
     # --- trực tiếp ---
 
@@ -2567,16 +2905,29 @@ class EvidenceTab(QWidget, I18nMixin):
         self._refresh_status()
 
     def _insert(self, event: dict, *, at_top: bool) -> None:
+        # Tính mọi ô TRƯỚC khi thêm dòng: nếu một ô lỗi thì bảng và `_rows`
+        # không bị bỏ dở nửa chừng. Thời điểm thiếu KHÔNG thành 1970 (S3-R2-QA1).
+        values = [self._time_cell(event), event.get("kind", ""), event.get("source", ""),
+                  event_subject(event), event_summary(event)]
         row = 0 if at_top else self.table.rowCount()
         self.table.insertRow(row)
         self._rows.insert(row, event)
-        values = [fmt_ts(event.get("ts", 0)), event.get("kind", ""), event.get("source", ""),
-                  event_subject(event), event_summary(event)]
         for col, value in enumerate(values):
             item = QTableWidgetItem(str(value))
             if col == 0:
                 item.setData(Qt.ItemDataRole.UserRole, event.get("event_id", ""))
             self.table.setItem(row, col, item)
+
+    @staticmethod
+    def _time_cell(event: dict) -> str:
+        return fmt_event_time(event.get("ts"), "timeline.time.missing")
+
+    def _retranslate_time_cells(self) -> None:
+        """Nhãn "thiếu" / "không hợp lệ" của cột thời gian theo ngôn ngữ mới."""
+        for row, event in enumerate(self._rows):
+            item = self.table.item(row, 0)
+            if item is not None:
+                item.setText(self._time_cell(event))
 
     def _reset_table(self) -> None:
         """Bảng đổi tập dòng: lựa chọn cũ và chi tiết đang chờ đều hết hiệu lực."""
@@ -2656,6 +3007,8 @@ class EvidenceTab(QWidget, I18nMixin):
         self._refresh_search_status()
 
     def on_search_result(self, payload: dict) -> None:
+        if self.timeline.on_search_result(payload):
+            return          # phản hồi của dòng thời gian, không phải của bảng
         if self.mode != MODE_HISTORY:
             return          # bảng không còn là kết quả tìm kiếm
         accepted = self._session.accept_result(payload)
@@ -2672,6 +3025,7 @@ class EvidenceTab(QWidget, I18nMixin):
         """Lỗi agent này thuộc tab bằng chứng (đang chờ hoặc đã cũ)?"""
         request_id = (data or {}).get("request_id")
         return (self._session.owns(request_id) or self._detail.owns(request_id)
+                or self.timeline.owns(request_id)
                 or str((data or {}).get("cmd", "")).startswith("expert_"))
 
     def on_command_error(self, data: dict) -> None:
@@ -2682,6 +3036,8 @@ class EvidenceTab(QWidget, I18nMixin):
             # và KHÔNG đánh dấu thất bại yêu cầu hiện tại — chỉ cảnh báo.
             self.compat_warning = (str(data.get("cmd") or "?"), str(data.get("error") or "error"))
             self._refresh_notice()
+            return
+        if self.timeline.on_command_error(data):
             return
         if self._session.accept_error(data):
             self._refresh_search_status()
@@ -2707,9 +3063,73 @@ class EvidenceTab(QWidget, I18nMixin):
 
     def _invalidate_detail(self) -> None:
         self._detail.invalidate()
+        self._detail_owner = ""
+        self._set_detail_event(None)
         self._render_detail([("evidence.pick_one", "", "identity")])
 
-    def _request_detail(self, event_id: str) -> None:
+    def _release_timeline_detail(self) -> None:
+        """Ý định xem chi tiết của dòng thời gian đã hết: yêu cầu đang chờ của
+        nó bị vô hiệu (phản hồi/lỗi đến muộn bị bỏ theo `request_id`) và
+        Inspector trở về trống. Không gửi gì. Chi tiết do bảng khám phá hay
+        màn hình khác mở thì không bị đụng tới."""
+        if self._detail_owner == DETAIL_OWNER_TIMELINE:
+            self._invalidate_detail()
+
+    def _show_timeline_local(self, event: dict) -> None:
+        """Dòng thời gian không có event_id: bản cục bộ, như bảng khám phá."""
+        self._detail.invalidate()
+        self._detail_owner = DETAIL_OWNER_TIMELINE
+        self._set_detail_event(None)
+        self._render_detail(evidence_detail_rows(event, t, fmt_detail_ts))
+
+    def _set_detail_event(self, event: dict | None) -> None:
+        self._detail_event = dict(event) if isinstance(event, dict) else None
+        self._refresh_inspector_actions()
+
+    def _refresh_inspector_actions(self) -> None:
+        event = self._detail_event
+        incidents = [str(i) for i in (event or {}).get("incident_ids") or [] if i]
+        self.inspector_incident_combo.clear()
+        for incident_id in incidents:
+            self.inspector_incident_combo.addItem(incident_id, incident_id)
+        self.inspector_incident_combo.setEnabled(bool(incidents))
+        self.inspector_incident_btn.setEnabled(bool(incidents))
+        self.inspector_around_btn.setEnabled(event is not None)
+
+    def _adopt_detail(self) -> None:
+        """Người dùng bấm từ CHÍNH chi tiết đang hiện (đã nhận xong, không chờ):
+        đó là ý định mới nhất, nên chi tiết ấy không còn thuộc dòng thời gian
+        sắp bị thay và được giữ lại."""
+        if self._detail_event is not None:
+            self._detail_owner = DETAIL_OWNER_INSPECTOR
+
+    def _timeline_for_detail_incident(self) -> None:
+        incident_id = self.inspector_incident_combo.currentData()
+        if incident_id:
+            self._adopt_detail()
+            self.open_incident_timeline(str(incident_id))
+
+    def _timeline_around_detail_event(self) -> None:
+        if self._detail_event is not None:
+            self._adopt_detail()
+            self.timeline.open_around(self._detail_event)
+
+    def open_incident_timeline(self, incident_id: str, first_seen=None, last_seen=None) -> bool:
+        """Cửa vào cho tab Sự cố và Event Inspector. Không có mốc thời gian thì
+        hỏi `incident_lookup` (bản ghi incident đã lưu); không có nữa thì từ
+        chối rõ ràng, không đoán một cửa sổ."""
+        incident_id = str(incident_id or "")
+        if not incident_id:
+            return False
+        if (first_seen is None or last_seen is None) and self.incident_lookup is not None:
+            record = self.incident_lookup(incident_id) or {}
+            first_seen = record.get("first_seen", first_seen)
+            last_seen = record.get("last_seen", last_seen)
+        return self.timeline.open_incident(incident_id, first_seen, last_seen)
+
+    def _request_detail(self, event_id: str, owner: str = DETAIL_OWNER_TAB) -> None:
+        self._set_detail_event(None)
+        self._detail_owner = owner
         if self.client.send_command(self._detail.request(event_id)):
             # Xoá chi tiết cũ ngay: ô chi tiết không được hiện event A dưới
             # lựa chọn B trong lúc chờ.
@@ -2745,7 +3165,9 @@ class EvidenceTab(QWidget, I18nMixin):
             # Dòng không có event_id: hiện bản cục bộ, và yêu cầu đang chờ
             # của lựa chọn trước không được phép vẽ đè lên nó.
             self._detail.invalidate()
-            self._render_detail(evidence_detail_rows(self._rows[row], t, fmt_ts))
+            self._detail_owner = DETAIL_OWNER_TAB
+            self._set_detail_event(None)
+            self._render_detail(evidence_detail_rows(self._rows[row], t, fmt_detail_ts))
 
     def open_event(self, event_id: str) -> None:
         """Cửa vào cho màn hình khác. Dùng lại ĐÚNG đường đã có, không dựng
@@ -2758,7 +3180,8 @@ class EvidenceTab(QWidget, I18nMixin):
         if not self._detail.accept(payload):
             return          # chi tiết của một lựa chọn đã cũ — bỏ
         # `event` rỗng: agent đã tra và KHÔNG có event này ("không tìm thấy").
-        self._render_detail(evidence_detail_rows(payload.get("event"), t, fmt_ts))
+        self._set_detail_event(payload.get("event"))
+        self._render_detail(evidence_detail_rows(payload.get("event"), t, fmt_detail_ts))
 
     def _render_detail(self, rows) -> None:
         self.detail.setRowCount(0)
@@ -5612,6 +6035,7 @@ class MainWindow(QMainWindow):
         self.log_tab = LogTab()
         self.log_tab.load_from_store(self.store)
         self.evidence_tab = EvidenceTab(self.client)
+        self.evidence_tab.incident_lookup = self.store.incident
         self.workspace_tab = LiveWorkspaceTab(self.client)
         self.reports_tab = ReportsTab(self.store, self.client)
         self.dns_tab = DnsTab(self.client)
@@ -5755,6 +6179,21 @@ class MainWindow(QMainWindow):
             for page_index, (_widget, page_key) in enumerate(pages):
                 section_tabs.setTabText(page_index, t(page_key))
         self._update_page_header()
+
+    def open_incident_timeline(self, incident_id: str, first_seen=None, last_seen=None) -> None:
+        """Từ tab Sự cố -> dòng thời gian trong tab Bằng chứng ĐÃ CÓ."""
+        self._show_evidence_tab()
+        self.evidence_tab.open_incident_timeline(incident_id, first_seen, last_seen)
+
+    def _show_evidence_tab(self) -> None:
+        location = getattr(self, "_evidence_location", None)
+        if location is not None:
+            outer, inner = location
+            self.tabs.setCurrentIndex(outer)
+            section = self.tabs.widget(outer)
+            select = getattr(section, "setCurrentIndex", None)
+            if select is not None:
+                select(inner)
 
     def open_evidence(self, event_id: str) -> None:
         """Từ báo cáo sự cố -> màn hình Expert Evidence ĐÃ CÓ.
