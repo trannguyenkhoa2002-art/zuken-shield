@@ -2395,6 +2395,77 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Không có mốc thời gian hợp lệ để dựng dòng thời gian.",
         "No valid timestamp to build a timeline from."),
     "timeline.refused.no_selection": ("Hãy chọn một dòng trước.", "Select a row first."),
+    # --- Tóm tắt cuộc điều tra (Sprint 4) ---
+    "investigation.title": ("Cuộc điều tra đang mở", "Current investigation"),
+    "investigation.field.context": ("Ngữ cảnh", "Context"),
+    "investigation.field.incident": ("Sự cố", "Incident"),
+    "investigation.field.record": ("Bản ghi sự cố", "Incident record"),
+    "investigation.field.title": ("Tiêu đề", "Title"),
+    "investigation.field.subject": ("Đối tượng", "Subject"),
+    "investigation.field.state": ("Trạng thái xử lý", "Handling state"),
+    "investigation.field.severity": ("Mức độ đã ghi", "Recorded severity"),
+    "investigation.field.first_seen": ("Thấy lần đầu", "First seen"),
+    "investigation.field.last_seen": ("Thấy lần cuối", "Last seen"),
+    "investigation.field.alerts": ("Alert", "Alerts"),
+    "investigation.field.window": ("Cửa sổ tìm kiếm", "Search window"),
+    "investigation.field.nearby_window": ("Cửa sổ event xung quanh", "Nearby-event window"),
+    "investigation.field.loaded": ("Event đã tải", "Events loaded"),
+    "investigation.field.completeness": ("Mức đầy đủ", "Completeness"),
+    "investigation.field.selected": ("Event đang chọn", "Selected event"),
+    "investigation.context.none": (
+        "Chưa mở cuộc điều tra nào. Chọn một sự cố ở tab Sự cố rồi bấm \"Mở dòng thời gian của sự cố\" (hoặc Enter / nhấp đúp), hoặc mở từ Event Inspector.",
+        "No investigation is open. Select an incident in the Incidents tab and press \"Open incident timeline\" (or Enter / double-click), or open one from the Event Inspector."),
+    "investigation.context.event": (
+        "Quanh event {event} — không xét sự cố nào.",
+        "Around event {event} — no incident is being checked."),
+    "investigation.record.unavailable": (
+        "Không đọc được bản ghi sự cố đã lưu; chỉ có mã sự cố.",
+        "The stored incident record could not be read; only the incident ID is known."),
+    "investigation.record.lookup_failed": (
+        "Không đọc được bản ghi sự cố đã lưu lúc này ({error}); chỉ có mã sự cố. Mở lại để thử lại.",
+        "The stored incident record could not be read right now ({error}); only the incident ID is known. Reopen to try again."),
+    "investigation.severity_value": (
+        "{severity} · điểm rủi ro {score}/100 (do bộ tương quan ghi, không tính lại)",
+        "{severity} · risk score {score}/100 (recorded by the correlation engine, not recalculated)"),
+    "investigation.alerts_value": (
+        "{count} alert được ghi trên sự cố", "{count} alerts recorded on the incident"),
+    "investigation.window_value": ("{start} → {end}", "{start} → {end}"),
+    "investigation.window.none": (
+        "Chưa có dòng thời gian cho sự cố này.", "No timeline is open for this incident."),
+    "investigation.loaded_value": (
+        "{rows} event trong khung này (tối đa {budget}): {referenced} có tham chiếu của sự cố, "
+        "{unchecked} chỉ gần về thời gian (chưa kiểm tham chiếu).",
+        "{rows} events in this view (at most {budget}): {referenced} referenced by the incident, "
+        "{unchecked} only near in time (reference not checked)."),
+    "investigation.loaded_value_event": (
+        "{rows} event trong khung này (tối đa {budget}); không xét sự cố nào.",
+        "{rows} events in this view (at most {budget}); no incident is being checked."),
+    "investigation.loaded_note": (
+        "Đây là số event ĐÃ TẢI trong khung có giới hạn, không phải tổng số event của sự cố.",
+        "This is the number of events LOADED in a bounded view, not the total number of events in the incident."),
+    "investigation.complete": (
+        "Tìm kiếm đã xong: mọi event có tham chiếu mà nó trả về trong cửa sổ này đều đã hiện. Event ngoài cửa sổ không được xét.",
+        "Search finished: every referenced event it returned for this window is shown. Events outside the window are not checked."),
+    "investigation.complete_event": (
+        "Tìm kiếm đã xong: mọi event nó trả về trong cửa sổ này đều đã hiện.",
+        "Search finished: every event it returned for this window is shown."),
+    "investigation.selected_value": ("{event} — {relation}", "{event} — {relation}"),
+    "investigation.selected.none": (
+        "Chưa chọn dòng nào trong dòng thời gian.", "No timeline row is selected."),
+    "investigation.back": ("Về sự cố trong tab Sự cố", "Show incident in Incidents tab"),
+    "investigation.clear": ("Đóng cuộc điều tra", "Close investigation"),
+    "investigation.back.not_listed": (
+        "Sự cố {incident} không có trong danh sách của tab Sự cố (chỉ hiện 100 sự cố đầu).",
+        "Incident {incident} is not in the Incidents tab list (only the first 100 incidents are listed)."),
+    "investigation.inspector.owner.tab": (
+        "Mở từ bảng Log Explorer hoặc màn hình khác.",
+        "Opened from the Evidence Explorer table or another screen."),
+    "investigation.inspector.owner.timeline": (
+        "Mở từ dòng thời gian điều tra.", "Opened from the investigation timeline."),
+    "investigation.inspector.owner.inspector": (
+        "Giữ lại từ Event Inspector (đã mở dòng thời gian từ event này).",
+        "Kept from the Event Inspector (a timeline was opened from this event)."),
+    "incidents.col_severity": ("Mức độ", "Severity"),
     "catalog.cat.authentication": ("Xác thực", "Authentication"),
     "catalog.cat.network": ("Mạng", "Network"),
     "catalog.cat.devices": ("Thiết bị và USB", "Devices and USB"),

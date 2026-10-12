@@ -275,3 +275,77 @@ Each row shows:
 - **raw evidence:** whether the raw line is *retained* or *not retained*. The content itself, already redacted at creation, is in the Inspector.
 
 All text is plain (table items and a `PlainText` status label); identifiers are never interpreted as markup. Control characters in kind and source are shown as `?`, as in §9.2. Labels are English and Vietnamese.
+
+## 11. Investigation workspace (Sprint 4)
+
+Status: **Sprint 4 contract (development).** A usability slice over the existing Incidents tab, investigation timeline (§10) and Event Inspector (§9.4). It adds **no** IPC command, query shape, schema change, index, COUNT, store, second Inspector or second timeline. Display logic is Qt-free in `shield/ui/investigation_view.py`.
+
+### 11.1 What existed, and the gap
+
+Before Sprint 4, an incident could already open its timeline (Incidents tab button, or the Inspector's incident list), and a timeline row already opened the Inspector. The gaps were in the workflow:
+- the Evidence tab did not say which incident was being investigated, beyond one status line;
+- the stored incident metadata (severity, state, first/last seen) was not visible there;
+- there was no way back to the incident;
+- opening an incident needed the button: no Enter or double-click;
+- the incident table showed the raw `state` value and colour-only risk bands, with no severity text;
+- the Inspector did not say where its event came from.
+
+### 11.2 Investigation overview
+
+The **Current investigation** panel sits above the timeline in the Evidence tab. It is read-only and sends nothing.
+
+**Sources.** It draws on exactly two:
+- **The stored incident record.** `Store.incident` is read once, by primary key, through `EvidenceTab.incident_lookup` when the timeline is opened. It is a **snapshot**, not a live view. It supplies the ID, title, subject, handling state, recorded severity and risk score, first/last seen and recorded alert count. Severity and risk are the correlation engine's stored values; nothing is recalculated. An unknown severity or state is shown literally, without colour.
+- **The open timeline's `TimelineModel`.** It supplies the search window (and the 7-day cap), the loaded row counts, completeness and the selected row.
+
+**Loaded is not total.** The count is *events loaded in this bounded view (at most 500)*, split into *referenced by the incident* and *only near in time (reference not checked)*. A permanent note says it is not the incident's total. No COUNT or extra search is made.
+
+**Completeness.** The panel repeats the timeline's own states:
+- loading or error;
+- INCOMPLETE because of reference truncation, the row budget, the 7-day cap or a nearby page limit;
+- refusal when the record has no usable time.
+
+Only a finished search with none of these says *Search finished*. That statement covers only what the query returned for the window, not the incident as a whole (S3-R1).
+
+**Times.** First/last seen and the window use the safe formatter of §10.2. Zero and negative values are real instants; a missing value is *time unavailable* and an unusable one *invalid time value*.
+
+**Missing data.** If the record cannot be read, the panel says so and shows only the incident ID. A temporary database failure is quoted, with a hint to reopen (§11.3). If the record has no usable time, the timeline is refused with no search sent, and the panel keeps the incident so the user can see why.
+
+**Context lifetime.**
+- Opening another incident replaces the context immediately. The previous incident's rows, window and counts are never shown under the new one, and late replies are rejected by `request_id`.
+- Opening an around-event timeline switches to *Around event X — no incident is being checked*.
+- **Close investigation**, or the timeline's own *Clear*, removes the context, the timeline and any detail the timeline opened.
+
+### 11.3 Navigation
+
+- **Incidents tab.** Selecting a row only selects; nothing is searched. **Enter** or a **double-click** on an incident does what *Open incident timeline* does: one incident search.
+  - **Real selection required (S4-R1).** Activation, and the button, need exactly one row in the actual selection, and the activated cell must be on that row. Qt's current index alone (for example after `clearSelection()`, which keeps `currentRow() == 0`) opens nothing and sends nothing. A current cell on a different row from the selection is ambiguous and is ignored. Activation with no valid selection is silent; the button still asks the user to pick one.
+  - **Refresh.** A refresh re-selects only an incident that was genuinely selected and is still listed. It never selects a replacement.
+- **Opening from another tab.** The Evidence tab is shown, the overview is scrolled into view, and keyboard focus moves to the timeline table.
+- **Show incident in Incidents tab** returns to the Incidents tab and selects the incident's row without searching. If the incident is not in the listed set (the first 100, ordered by risk then last seen), the panel says so.
+- **Navigation boundary (S4-R2).** Opening an incident first retires the current investigation, before any step that can fail:
+  - the timeline's sessions are cancelled, so late replies and errors are rejected by `request_id`;
+  - timeline-owned detail is released;
+  - the screen is redrawn;
+  - nothing is sent.
+
+  Only then is the stored record read. This holds for **every** entry path. The Incidents tab does not read the Store on activation (S4-R2a): it passes the validated row's incident ID, and the `first_seen`/`last_seen` that row already holds from `list_incidents` (the same table and columns as `Store.incident`), to the existing opener. The record read in the Evidence tab is therefore the **only** read, and it happens after retirement.
+  - **Who classifies errors.** The lookup is wired by the main window as `guarded_incident_lookup(Store.incident)`. "Database unavailable" errors (any `OperationalError`, such as locked, busy or I/O, and a plain `DatabaseError` such as a malformed file) become `IncidentRecordUnavailable`, which is the only error the Evidence tab catches. It still contains no SQL. Programming errors (`ProgrammingError`, `IntegrityError` and others) still raise, but only after the old investigation has been retired.
+  - **What the user sees.** The panel names the requested incident and states that its record could not be read, quoting the error.
+    - With explicit, valid times (as the Incidents tab passes from the displayed row), the existing bounded search runs.
+    - Without them, the timeline is refused and no window is invented.
+  - **Incidents tab.** It makes no Store read of its own. Its row times are the values listed at the last table refresh (the agent pushes `incidents_updated` and the tab re-reads on refresh). The summary shows the record read at open, so it may hold a newer `last_seen` than the window when the incident changed after the last list refresh. A row without times is opened without times: the record supplies them, or the timeline is refused.
+  - **Retry.** Reopening after the fault clears opens the incident normally.
+- **Inspector ownership (refines S3-R2).** When the user opens a timeline from the Inspector's own buttons, that completed detail is still kept. When **another incident is opened from outside the Inspector** (Incidents tab or another screen), a detail kept that way is released, so evidence from the previous investigation does not stay under the new one. Detail opened from the explorer table or by `open_event` is not affected, as before.
+- **Inspector origin.** A line above the Inspector says where the event came from:
+  - the explorer table or another screen;
+  - the investigation timeline;
+  - kept from the Inspector.
+
+### 11.4 Attention cues
+
+- **Incidents table.** A **Severity** column shows the recorded severity as text, bold and coloured only for *warning* and *critical*. Other values are shown literally without colour. The existing risk column and its bands are unchanged. The handling state is shown translated.
+- **Inspector.** *Related alerts* and *Related incidents* are bold and coloured when, and only when, stored links exist. The original IDs remain the text.
+- **Timeline.** Relationship labels are unchanged (§10.4). Nothing is labelled "not referenced", and closeness in time is never presented as a relationship.
+
+Colour is never the only signal: every emphasised value is also text. No severity, risk or attack conclusion is generated. All values are plain text; untrusted identifiers and titles are shown with `display_value` (§9.2). English and Vietnamese labels follow a language switch.
