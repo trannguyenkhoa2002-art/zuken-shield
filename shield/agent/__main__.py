@@ -65,7 +65,12 @@ from shield.ai.audit import InvestigationAudit
 from shield.response.jobs import ResponseJobStore, TransitionError
 from shield.agent.log_export import ExportConfig, LogExporter
 from shield.agent.problems import ProblemReporter, detect_problems, problem_to_alert, resolved_message
-from shield.agent.store import GraphIngestError, Store
+from shield.agent.store import GraphIngestError, Store, StoreLockTimeout
+from shield.evidence.query_service import (
+    InvestigationQueryService,
+    ShutdownReport,
+    read_only_connector,
+)
 from shield.agent import switch
 from shield.agent.switch import ALL, MAX_PAUSE_S, MonitoringSwitch, set_switch
 from shield.assessment.exporters import coverage
@@ -2078,6 +2083,29 @@ def _log_export_status(exporter_box: dict, live: LiveStats | None) -> dict:
     return status
 
 
+async def settle_query_service(query_service: InvestigationQueryService) -> ShutdownReport:
+    """Dừng dịch vụ truy vấn điều tra với kết quả phân biệt được (S5-R2-QA2).
+
+    1. `aclose()`: rào chuyển giao đóng ngay, SQL bị cắt, nhật ký đã nợ chạy
+       hoặc hết hạn chờ khoá — trong thời gian dừng êm có trần.
+    2. Luồng nhật ký còn sống: `wait_until_store_safe()` — KHÔNG giới hạn chỉ
+       khi một nhật ký ĐANG GHI dưới khoá Store (ngoại lệ đã duyệt), có trần
+       với mọi pha khác. Một luồng SQL kẹt KHÔNG kéo dài bước này: sau rào nó
+       không còn tạo được nhật ký nào.
+    Trả về báo cáo cuối; người gọi chỉ đóng Store khi `store_safe_to_close`.
+    """
+    report = await query_service.aclose()
+    if not report.clean:
+        logger.error("Truy vấn điều tra chưa dừng sạch sau thời gian chờ êm: %s", report)
+    if report.audit_thread_alive:
+        report = await query_service.wait_until_store_safe()
+        logger.warning("Luồng nhật ký điều tra: %s", report)
+    if report.sql_thread_alive and report.store_safe_to_close:
+        logger.warning("Một câu SQL điều tra chưa dừng; nó không còn chạm được Store "
+                       "(rào đã đóng) và sẽ tự đóng connection chỉ đọc của nó")
+    return report
+
+
 async def handle_command(
     msg: dict,
     store: Store,
@@ -2094,6 +2122,7 @@ async def handle_command(
     ingest_server: LogIngestServer | None,
     exporter_box: dict,
     live: LiveStats | None = None,
+    query_service: InvestigationQueryService | None = None,
 ) -> None:
     """Allowlist lệnh từ UI — agent validate lại mọi thứ, không tin UI.
 
@@ -2674,24 +2703,87 @@ async def handle_command(
         # Không đi qua Capability broker: đó là cổng cho MODEL, và ở đây không
         # có model nào. Người dùng đã qua kiểm quyền của chính socket IPC.
         from shield.evidence.queries import EvidenceQueries, QueryTimeout
+        from shield.evidence.query_service import AuditFailed, QueryBusy, QueryCancelled
 
-        queries = EvidenceQueries(store.conn, caller=f"expert:{principal}")
-        try:
+        def run_query(queries: EvidenceQueries) -> dict:
             if cmd == "expert_get_event":
-                payload = {"event": queries.get_event(str(msg.get("event_id", "")))}
+                return {"event": queries.get_event(str(msg.get("event_id", "")))}
+            return queries.search_events(
+                start_time=msg.get("start_time"), end_time=msg.get("end_time"),
+                kind=str(msg.get("kind", "")), source=str(msg.get("source", "")),
+                origin=str(msg.get("origin", "")),
+                event_id=str(msg.get("event_id", "")),
+                incident_id=str(msg.get("incident_id", "")),
+                alert_id=msg.get("alert_id"),
+                # Nguyên văn, KHÔNG `or {}`: `[]`, `false`, `0` là bộ lọc
+                # hỏng và phải bị từ chối, không được thành "không lọc".
+                filters=msg.get("filters"),
+                limit=msg.get("limit", 100), cursor=str(msg.get("cursor", "")))
+
+        def audit_record(last: dict) -> tuple[dict, str]:
+            # Đọc không phải hành động, nhưng nó vẫn là DỮ LIỆU RỜI KHỎI kho.
+            # Ghi phạm vi và số dòng — KHÔNG ghi nội dung. BẮT BUỘC: dữ liệu
+            # chỉ được trả SAU khi dòng này đã ghi được.
+            return ({"principal": principal, "scope": last.get("params", {}),
+                     "rows": last.get("rows", 0)},
+                    f"{last.get('rows', 0)} dòng trong {last.get('elapsed_s', 0):.3f}s")
+
+        def audit(_payload: dict, last: dict, context) -> None:
+            # Trên luồng nhật ký của dịch vụ: CHỜ khoá Store có hạn (S5-R2).
+            # Hết hạn -> StoreLockTimeout, không ghi gì, không trả dữ liệu.
+            params, result = audit_record(last)
+            store.add_audit_log_within(context.remaining(), cmd, params, result,
+                                       on_locked=context.mark_writing)
+
+        caller = f"expert:{principal}"
+        try:
+            if query_service is not None:
+                # Sprint 5: dịch vụ sở hữu TRỌN vòng đời — một chỗ từ lúc nhận
+                # tới khi nhật ký bắt buộc xong; SQL trên worker chỉ đọc (cắt
+                # được), nhật ký trên luồng riêng của dịch vụ (không qua
+                # executor dùng chung). Vòng lặp chỉ CHỜ (await).
+                payload, _last = await query_service.run(caller, run_query, audit)
             else:
-                payload = queries.search_events(
-                    start_time=msg.get("start_time"), end_time=msg.get("end_time"),
-                    kind=str(msg.get("kind", "")), source=str(msg.get("source", "")),
-                    origin=str(msg.get("origin", "")),
-                    event_id=str(msg.get("event_id", "")),
-                    incident_id=str(msg.get("incident_id", "")),
-                    alert_id=msg.get("alert_id"),
-                    # Nguyên văn, KHÔNG `or {}`: `[]`, `false`, `0` là bộ lọc
-                    # hỏng và phải bị từ chối, không được thành "không lọc".
-                    filters=msg.get("filters"),
-                    limit=msg.get("limit", 100), cursor=str(msg.get("cursor", "")))
-        except (ValueError, TypeError, QueryTimeout) as exc:
+                # Gọi trực tiếp (kiểm thử đơn vị, công cụ ngoài agent): đường
+                # cũ, đồng bộ trên connection của Store, như bản trước Sprint 5.
+                # Agent luôn truyền `query_service` (xem `main_async`).
+                queries = EvidenceQueries(store.conn, caller=caller)
+                payload = run_query(queries)
+                try:
+                    store.add_audit_log(cmd, *audit_record(
+                        queries.audit.entries[-1] if queries.audit.entries else {}))
+                except Exception as exc:  # noqa: BLE001 — phân loại ở `except AuditFailed`
+                    failure = AuditFailed("audit_failed")
+                    failure.__cause__ = exc
+                    raise failure from exc
+        except AuditFailed as failure:
+            cause = failure.__cause__
+            if not isinstance(cause, (sqlite3.Error, StoreLockTimeout)):
+                # Lỗi lập trình trong đường nhật ký: không nuốt.
+                if cause is None:
+                    raise
+                raise cause from None
+            # Nhật ký truy vấn là BẮT BUỘC: không ghi được thì không trả dữ
+            # liệu — trả về kết quả lúc này là một lần đọc không có dấu vết.
+            # Chỉ lỗi SQLite (khoá, I/O, đĩa đầy) thành `audit_failed`. Client
+            # nhận một mã chung, không thấy câu SQL hay đường dẫn. (Một lỗi
+            # SAU khi đã commit không chứng minh là không có dòng nhật ký.)
+            logger.warning("expert query %s: không ghi được nhật ký truy vấn: %s", cmd, cause)
+            await ipc.send_to(client_id, "command_error", {
+                "cmd": cmd, "error": "audit_failed", "request_id": msg.get("request_id")})
+            return
+        except QueryTimeout:
+            # Hết ngân sách: KHÔNG phải một trang rỗng. Mã ổn định để giao diện
+            # dịch được (trước đây là một câu tiếng Việt cố định).
+            await ipc.send_to(client_id, "command_error", {
+                "cmd": cmd, "error": "query_timeout", "request_id": msg.get("request_id")})
+            return
+        except (QueryBusy, QueryCancelled) as exc:
+            # Hàng đợi đầy / agent đang dừng: từ chối có tên, không xếp hàng vô hạn.
+            await ipc.send_to(client_id, "command_error", {
+                "cmd": cmd, "error": exc.code, "request_id": msg.get("request_id")})
+            return
+        except (ValueError, TypeError) as exc:
             # Fail closed: bộ lọc hỏng thì TỪ CHỐI, không âm thầm bỏ qua điều
             # kiện rồi trả về một trang trông có vẻ đúng. `request_id` đi kèm để
             # giao diện biết lỗi này thuộc tìm kiếm NÀO — lỗi của một tìm kiếm
@@ -2707,23 +2799,6 @@ async def handle_command(
             logger.warning("expert query %s thất bại: %s", cmd, exc)
             await ipc.send_to(client_id, "command_error", {
                 "cmd": cmd, "error": "query_failed", "request_id": msg.get("request_id")})
-            return
-        # Đọc không phải hành động, nhưng nó vẫn là DỮ LIỆU RỜI KHỎI kho. Ghi
-        # phạm vi và số dòng — KHÔNG ghi nội dung.
-        last = queries.audit.entries[-1] if queries.audit.entries else {}
-        try:
-            store.add_audit_log(cmd, {"principal": principal,
-                                      "scope": last.get("params", {}),
-                                      "rows": last.get("rows", 0)},
-                                f"{last.get('rows', 0)} dòng trong {last.get('elapsed_s', 0):.3f}s")
-        except sqlite3.Error as exc:
-            # Nhật ký truy vấn là BẮT BUỘC: không ghi được thì không trả dữ
-            # liệu — trả về kết quả lúc này là một lần đọc không có dấu vết.
-            # Chỉ bắt lỗi SQLite (khoá, I/O, đĩa đầy); lỗi lập trình vẫn nổi
-            # lên. Client nhận một mã chung, không thấy câu SQL hay đường dẫn.
-            logger.warning("expert query %s: không ghi được nhật ký truy vấn: %s", cmd, exc)
-            await ipc.send_to(client_id, "command_error", {
-                "cmd": cmd, "error": "audit_failed", "request_id": msg.get("request_id")})
             return
         payload["request_id"] = msg.get("request_id")
         await ipc.send_to(client_id, cmd + "_result", payload)
@@ -3656,11 +3731,15 @@ async def main_async(args: argparse.Namespace) -> None:
     exporter_box = {"exporter": LogExporter(
         ExportConfig.from_dict(store.get_log_export_config())
     )}
+    # Truy vấn điều tra chạy trên worker riêng với connection CHỈ ĐỌC tới đúng
+    # file của Store (Sprint 5) — không bao giờ trên vòng lặp này.
+    # Luồng worker chỉ được tạo ở truy vấn đầu tiên.
+    query_service = InvestigationQueryService(read_only_connector(store.path))
     ipc = IpcServer(
         on_command=lambda msg: handle_command(
             msg, store, own_iface, traffic_manager, event_bus, ipc, tarpit_manager, response_executor,
             privileged_client, health_status, monitoring, syslog_collector, ingest_server,
-            exporter_box, live,
+            exporter_box, live, query_service=query_service,
         )
     )
     traffic_manager.ipc = ipc
@@ -3907,8 +3986,18 @@ async def main_async(args: argparse.Namespace) -> None:
         if ingest_server is not None:
             await ingest_server.stop()
         await syslog_collector.stop()
+        # Dừng truy vấn điều tra TRƯỚC IPC và Store (S5-R2): từ chối việc mới,
+        # huỷ việc chờ, cắt câu đang chạy, đóng connection của worker, và cho
+        # mọi nhật ký bắt buộc còn lại MỘT hạn chờ khoá Store chung. Tín hiệu
+        # dừng không đi qua executor dùng chung. Kết quả phân biệt được:
+        report = await settle_query_service(query_service)
         await ipc.close()
-        store.close()
+        if report.store_safe_to_close:
+            store.close()
+        else:
+            # Không thể xảy ra theo hợp đồng §12.6 trừ khi luồng nhật ký vượt
+            # trần chờ của nó mà không ghi: KHÔNG đóng Store dưới nó.
+            logger.critical("Không đóng Store: luồng nhật ký điều tra còn sống (%s)", report)
 
 
 def main() -> None:

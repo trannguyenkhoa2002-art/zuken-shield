@@ -349,3 +349,160 @@ Only a finished search with none of these says *Search finished*. That statement
 - **Timeline.** Relationship labels are unchanged (§10.4). Nothing is labelled "not referenced", and closeness in time is never presented as a relationship.
 
 Colour is never the only signal: every emphasised value is also text. No severity, risk or attack conclusion is generated. All values are plain text; untrusted identifiers and titles are shown with `display_value` (§9.2). English and Vietnamese labels follow a language switch.
+
+## 12. Investigation query execution (Sprint 5)
+
+Status: **Sprint 5 contract (development).** It changes **where and how long** `expert_search_events` and `expert_get_event` run. It does not change **what** they return: same `EvidenceQueries` methods, same SQL, ordering, limits, cursor, reference resolution and redaction. No IPC command, schema, index or write path was added.
+
+### 12.1 What was blocking
+
+`handle_command` ran both commands synchronously on the agent's asyncio thread, through the shared `Store` connection. That connection is serialized by a process-wide lock, which is also used by ingest, backup and the other `to_thread` work.
+
+**Effects:**
+- While a query was **waiting** for that lock, or **executing** SQL, the whole event loop stopped: every IPC client, event and alert consumers, and timers.
+- `EvidenceQueries` checks its 5-second budget only **between** statements, so a running statement or a lock wait could not be cut.
+- Nothing bounded how many queries could pile up behind each other.
+
+### 12.2 Execution model
+
+One `InvestigationQueryService` (`shield/evidence/query_service.py`) per agent. It owns the **whole lifecycle** of an accepted request:
+
+**admission → read-only SQL → mandatory audit → terminal reply**
+
+- **Admission: one slot per request, end to end (S5-R1).**
+  - An accepted request holds a slot from admission until its mandatory audit has **settled**: written, or failed with an error. The slot is not freed when the SQL step finishes.
+  - There are `1 + QUERY_QUEUE_LIMIT` = 9 slots, shared across all clients.
+  - When all are taken, a request is refused **immediately** with `query_busy`. A refused request runs no SQL and queues no audit.
+  - Every path frees the slot exactly once:
+    - the job is cancelled while still queued;
+    - shutdown, before or during SQL;
+    - SQL error, timeout or interruption;
+    - audit success or audit failure.
+- **SQL thread.** A single non-daemon thread opens its own connection inside that thread on first use:
+  - `file:<store.path>?mode=ro` with `PRAGMA query_only=ON`;
+  - an explicit, absolute path with no fallback, never `immutable`;
+  - the Python thread check is left on;
+  - the connection is used and closed only by that thread.
+
+  The Store connection and its lock are not used for reads. Each `SELECT` is an autocommit read, so no long transaction pins the WAL.
+- **Audit thread (S5-R1, S5-R2).**
+  - The mandatory audit (`store.add_audit_log`, through the Store's own locked write connection, **never** the read-only one) runs on a second, service-owned thread. It does not use the shared asyncio executor.
+  - It is queued by the SQL thread as soon as a read completes, independently of the handler.
+  - Cancelling the waiting handler, or the client disconnecting, therefore **cannot skip** the audit of evidence already read. A read interrupted by its budget or by shutdown read nothing and owes no audit.
+  - The reply is released **only after** the audit is written.
+  - At most 9 audits can be outstanding, and they run one at a time.
+  - **Bounded lock wait (S5-R2, round 2).** The audit takes the Store's process lock through `Store.add_audit_log_within(timeout, …)`, waiting at most `AUDIT_LOCK_TIMEOUT_S` = 5 s. That equals the Store's own SQLite `busy_timeout`.
+    - If the lock is not acquired in time, the request fails (`audit_failed`, no data) and **nothing is written, then or later**.
+    - Its slot is freed once.
+    - No other Store user's locking changes.
+- **Loop.** The handler `await`s one future (`asyncio.wrap_future`); nothing waits synchronously on the loop.
+
+**Recorded stages.** The lifecycle distinguishes:
+- evidence read completed (SQL thread `completed`);
+- audit submitted (queued to the audit thread);
+- audit persisted (`audited`) or audit failed (`audit_failed`);
+- result released (the handler's `send_to` after a successful audit).
+
+Client disconnect and handler cancellation do not change those stages. Shutdown is described in §12.6.
+
+### 12.3 Bounds and time (S5-N2: what the 5 seconds does and does not cover)
+
+| Stage | Bound | Notes |
+|---|---|---|
+| Admission | 9 accepted requests end to end | then `query_busy`, immediately |
+| Waiting for the SQL thread | **not a fixed time** | up to 8 queued requests, each up to its own SQL bound below |
+| SQLite lock wait | `busy_timeout` = the **full** budget (5 s, `DEFAULT_TIMEOUT_S`), set per query | the progress handler does not run while waiting |
+| SQL execution | the deadline is `job start + 5 s`, enforced by the progress handler every 1,000 VM steps | it is measured from job start, not reset after a lock wait. A lock wait plus execution therefore ends at about the budget after the lock is acquired, at the latest. Long single C-level steps and scheduling add small delays; this is not a hard real-time limit. |
+| Post-query Python (row conversion, redaction) | **not separately bounded** | at most 500 rows per page |
+| Mandatory audit: waiting for the Store's process lock | **5 s** (`AUDIT_LOCK_TIMEOUT_S`), then `audit_failed` | During shutdown, all remaining audits share **one** deadline, 5 s from the start of shutdown |
+| Mandatory audit: writing (lock held) | **not cut** | A few SQLite statements and commits, each SQLite lock wait capped by the Store's `busy_timeout` 5 s, plus the forensic-ledger `fsync`. **Kernel I/O has no bound.** |
+| Same client's next command | **not bounded by 5 s** | IPC handles one client's commands in order, so its next command waits for the whole lifecycle above |
+
+The 5-second budget is therefore a bound on **SQLite work for one query**. It is not an end-to-end request deadline.
+
+### 12.4 Terminal states
+
+Each accepted request ends in exactly one correlated reply, unless its handler was cancelled:
+- a result, released only after the audit was written;
+- `command_error` with the existing errors: validation text, `query_failed`, `audit_failed`;
+- or one of the new codes below.
+
+| Code | Meaning |
+|---|---|
+| `query_timeout` | The budget was exceeded and the statement was interrupted, or the between-statement check fired. Not an empty page. *Previously: a fixed Vietnamese sentence.* |
+| `query_busy` | Refused because no slot was free; it never ran. |
+| `query_cancelled` | The agent is stopping: queued work never ran, and running SQL was interrupted. |
+
+- **`audit_failed`.** The audit's SQLite error, or its Store-lock deadline passing, means no data is returned. A failure raised *after* a durable write does not prove that no row exists. A programming error in the audit path still propagates.
+- **UI.** The Explorer, timeline, investigation summary and Inspector show the three new codes, plus the UI's own `connection_lost`, as translated text that keeps the code. A timed-out or interrupted search is never shown as complete (§11.2).
+- **Lost connection.** When the connection to the agent drops, every request that was sent and is still pending ends as `connection_lost` instead of staying on "Searching…". Late replies after a reconnect are rejected by `request_id`.
+- **Other codes** display as before.
+- **Failure audits (S5-N1, unchanged from the base).** Failed, timed-out, interrupted and refused queries do **not** produce a durable `audit_log` row. Their per-query `QueryAudit` entry is in memory only and is discarded. Only successful reads are durably audited, as before Sprint 5. Busy refusals read nothing.
+
+### 12.5 What is, and is not, cancelled
+
+| Situation | What happens |
+|---|---|
+| A newer UI request supersedes an older one | **No backend cancellation** (no new IPC). The older query runs to completion or to its budget, its audit is still written, and its reply is discarded by `request_id`. |
+| Investigation closed | Same: replies are discarded by `request_id`, and no request is sent. |
+| Client disconnects | Running or queued work still completes, **including its audit**. The reply is dropped (`send_to` returns false). |
+| Handler cancelled while its job is still queued | The job does not run and its slot is freed. |
+| Handler cancelled while its job is running | SQL runs to completion or to its budget, then **the audit is still written**. Nothing is replied. |
+
+### 12.6 Shutdown (S5-R2, S5-R2-QA2, S5-R3)
+
+**The SQL → audit handoff fence.**
+- The SQL thread may queue a mandatory audit only while the handoff is **open**. It checks the fence and queues the audit **inside one hold of the service lock**.
+- Shutdown closes the fence under the same lock **and publishes the audit thread's stop marker in the same step**.
+- So every audit owed before the fence is ahead of the marker and is processed, and nothing can be queued behind it.
+- The audit thread therefore stops without waiting for any SQL statement, including a stuck one.
+- A read that completes **after** the fence (successfully or not) settles as `query_cancelled`: no audit, no data, no Store access, and its slot freed once. A read that never completes keeps its slot and is reported in `in_flight`.
+
+`main_async`'s `finally` block calls `settle_query_service(query_service)` and then:
+
+1. **`aclose()`.**
+   - **Signal.** `signal_stop()` runs directly on the loop thread, with no executor hop. It:
+     - refuses new work (`query_cancelled`);
+     - sets one shared Store-lock deadline, 5 s from now, for owed audits;
+     - **closes the handoff fence and publishes the audit stop marker**;
+     - interrupts running SQL;
+     - **cancels queued SQL itself**, without waiting for a possibly stuck SQL thread;
+     - publishes the SQL stop marker.
+   - **Audit thread.** It processes the audits owed before the fence. Those waiting for the Store lock fail at the shared deadline (`audit_failed`, nothing written). Those that get the lock write normally. Then it exits.
+   - **SQL thread.** It finishes or is interrupted, closes **its own** read-only connection, and exits.
+   - **Waiting.** `aclose()` polls (no executor) for up to its grace period: SQL budget + audit-lock deadline + 1 s, which is 11 s by default.
+   - **Result.** It returns a `ShutdownReport` with `clean`, `sql_thread_alive`, `audit_thread_alive`, `audit_phase`, `in_flight`, `startup_error`, `handoff_closed` and `store_safe_to_close`. `store_safe_to_close` means the audit thread has stopped **and** the fence is closed, or no SQL thread exists.
+2. **Live audit thread.** Only then does it wait, with `wait_until_store_safe()`:
+   - **Open-ended only while `audit_phase == "writing"`.** This is the **approved** exception: an audit that has acquired the Store lock and entered the protected write. Its SQLite waits are capped by `busy_timeout` (5 s per statement); a kernel `fsync` stall is not.
+   - **Bounded for any other phase** (lock deadline + 1 s). An idle or lock-waiting auditor is never described as writing.
+3. `ipc.close()`; then `store.close()` **only if** `store_safe_to_close`. Otherwise the agent logs a critical error and leaves the Store open. That is unreachable under this contract unless an auditor overruns its bound without writing.
+
+**Controlling outcomes:**
+
+| Outcome | Report | Store |
+|---|---|---|
+| **A: clean** | `clean`; both threads stopped; connection closed by its own thread; every owed audit settled | closed |
+| **B: surviving read** | **not `clean`**; `sql_thread_alive`; auditor stopped; fence closed; `store_safe_to_close`; the read's slot still counted in `in_flight` | closed |
+| **Active protected write (approved)** | `audit_phase="writing"`; not `store_safe_to_close`; the agent waits for it, then continues with outcome A or B | closed only after the write |
+| **Partial startup** | `startup_error` set; rollback (§S5-R3) | closed |
+
+**Outcome B in detail:** "Store safe" is **not** "service stopped". The surviving read thread can never use the Store:
+- it has its own read-only connection;
+- the audit callable that touches the Store runs only on the stopped audit thread;
+- the closed fence stops it from queuing audit work.
+
+When the read eventually ends, its request settles as `query_cancelled`, its connection is closed on its own thread, and the thread exits.
+
+**Partial startup (S5-R3).** Both threads start under the service lock. If either fails to start:
+- the fence is closed, which also sends the audit stop marker, so a started audit thread exits;
+- queued jobs are settled once;
+- the service stays stopped;
+- the **original** exception propagates.
+
+**Limits.**
+- No universal hard real-time shutdown bound is claimed.
+- The approved active-write exception can wait indefinitely on kernel I/O.
+- A stuck read thread is non-daemon, so the **process** cannot exit until that read returns. SQLite statements are interrupted, but a single long C-level step or a Python user function is not.
+- Real signal or service-manager termination is not qualified.
+
+**Error path.** If the process exits without `aclose()`, the SQL thread closes the fence in its cleanup, and the idle threads see that the main thread has finished and exit.

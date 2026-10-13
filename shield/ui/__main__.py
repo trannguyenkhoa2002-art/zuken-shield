@@ -89,9 +89,11 @@ from shield.ui.evidence_view import (
     EvidenceSearchSession,
     event_subject,
     event_summary,
+    error_text,
     evidence_detail_rows,
     is_uncorrelated_error,
     parse_bounded_int,
+    with_error_text,
 )
 from shield.ui.incident_view import correlation_reason_rows
 from shield.ui.investigation_view import (
@@ -2597,7 +2599,8 @@ class InvestigationTimelinePanel(QWidget):
     def _render(self) -> None:
         selected = self._selected_event()
         keep = (selected or {}).get("event_id")
-        lines = [t(key).format(**params) for key, params in self.model.status_lines()]
+        lines = [t(key).format(**with_error_text(params, t))
+                 for key, params in self.model.status_lines()]
         self.status_label.setText("\n".join(lines))
         entries = self.model.entries()
         self.table.blockSignals(True)
@@ -3204,6 +3207,20 @@ class EvidenceTab(QWidget, I18nMixin):
             self._observe(event)
         self._refresh_search_status()
 
+    def on_agent_disconnected(self) -> None:
+        """Mất kết nối tới agent (Sprint 5): mọi yêu cầu ĐÃ GỬI còn chờ của
+        tab này — bảng khám phá, dòng thời gian, chi tiết — kết thúc bằng lỗi
+        `connection_lost` thay vì treo ở "Đang tìm…". Không gửi gì; phản hồi
+        đến muộn sau khi nối lại bị bỏ theo `request_id`."""
+        if self._session.connection_lost() and self.mode == MODE_HISTORY:
+            self._refresh_search_status()
+        model = self.timeline.model
+        if model.linked.connection_lost() | model.nearby.connection_lost():
+            self.timeline._render()
+        if self._detail.connection_lost():
+            self._render_detail([("evidence.detail.failed", error_text(self._detail.error, t),
+                                  "identity")])
+
     def owns_error(self, data: dict) -> bool:
         """Lỗi agent này thuộc tab bằng chứng (đang chờ hoặc đã cũ)?"""
         request_id = (data or {}).get("request_id")
@@ -3226,12 +3243,13 @@ class EvidenceTab(QWidget, I18nMixin):
             self._refresh_search_status()
             return
         if self._detail.accept_error(data):
-            self._render_detail([("evidence.detail.failed", self._detail.error, "identity")])
+            self._render_detail([("evidence.detail.failed", error_text(self._detail.error, t),
+                                  "identity")])
         # Còn lại: lỗi của một yêu cầu đã cũ — không bật hộp thoại cho nó.
 
     def _refresh_search_status(self) -> None:
         key, params = self._session.status()
-        text = t(key).format(**params)
+        text = t(key).format(**with_error_text(params, t))
         if self._session.refs_truncated:
             text += "\n" + t("evidence.search.refs_truncated").format(**params)
         self.status_label.setText(text)
@@ -6600,6 +6618,8 @@ class MainWindow(QMainWindow):
         self._connected = connected
         self.connection_badge.setText(t("header.agent_online" if connected else "header.agent_offline"))
         self.connection_badge.setProperty("online", connected)
+        if not connected:
+            self.evidence_tab.on_agent_disconnected()
         self.monitoring_control.set_agent_online(connected)
         # Mất agent nghĩa là mọi con số trên màn hình đã ngừng cập nhật. Để
         # chúng đứng nguyên trông y hệt đang chạy — đó mới là chỗ nguy hiểm.

@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from shield.ui.event_catalog import display_value
+from shield.ui.evidence_view import with_error_text
 from shield.ui.i18n import STRINGS
 from shield.ui.timeline_view import (
     LINK_INCIDENT,
@@ -120,7 +121,7 @@ def _completeness(model: TimelineModel, translate, done_key: str) -> tuple[str, 
     for key, params in model.status_lines():
         if not key.startswith(_COMPLETENESS_PREFIXES):
             continue
-        lines.append(translate(key).format(**params))
+        lines.append(translate(key).format(**with_error_text(params, translate)))
         if key.startswith("timeline.status.loading"):
             tone = tone or TONE_PENDING
         else:

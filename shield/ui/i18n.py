@@ -2268,6 +2268,19 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Không gửi được yêu cầu chi tiết: chưa kết nối tới agent.",
         "The detail request could not be sent: not connected to the agent.",
     ),
+    # Mã lỗi truy vấn điều tra (Sprint 5). Luôn giữ lại mã gốc trong ngoặc.
+    "evidence.error.query_timeout": (
+        "truy vấn chạy quá ngân sách thời gian và đã bị dừng — kết quả KHÔNG đầy đủ, không có nghĩa là không có event (query_timeout)",
+        "the query exceeded its time budget and was stopped — results are NOT complete; this does not mean there are no events (query_timeout)"),
+    "evidence.error.query_busy": (
+        "agent đang chạy quá nhiều truy vấn; yêu cầu bị từ chối, hãy thử lại (query_busy)",
+        "the agent is running too many queries; the request was refused, try again (query_busy)"),
+    "evidence.error.query_cancelled": (
+        "truy vấn bị huỷ vì agent đang dừng (query_cancelled)",
+        "the query was cancelled because the agent is stopping (query_cancelled)"),
+    "evidence.error.connection_lost": (
+        "mất kết nối tới agent trước khi có kết quả — không có nghĩa là không có event (connection_lost)",
+        "the connection to the agent was lost before a result arrived — this does not mean there are no events (connection_lost)"),
     "evidence.detail.failed": (
         "Không tải được chi tiết event (KHÔNG có nghĩa là event không tồn tại)",
         "Event detail could not be loaded (this does NOT mean the event does not exist)",

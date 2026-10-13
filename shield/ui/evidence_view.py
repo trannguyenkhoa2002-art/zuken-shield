@@ -28,6 +28,26 @@ PROVENANCE_FIELDS = ("source", "origin", "trust", "collector_version",
                      "content_hash", "signature_status", "ts_ingested")
 
 
+# Mã lỗi ổn định mà agent gửi trong `command_error` cho truy vấn điều tra
+# (Sprint 5), cộng mã của chính giao diện khi mất kết nối. Chỉ những mã này
+# được dịch; mã khác hiện nguyên văn như trước. Bản dịch luôn giữ lại mã gốc.
+ERROR_CONNECTION_LOST = "connection_lost"
+TRANSLATED_ERRORS = ("query_timeout", "query_busy", "query_cancelled", ERROR_CONNECTION_LOST)
+
+
+def error_text(code, translate) -> str:
+    """Mô tả dễ đọc của một mã lỗi đã biết; mã lạ giữ nguyên văn."""
+    text = str(code or "")
+    return translate(f"evidence.error.{text}") if text in TRANSLATED_ERRORS else text
+
+
+def with_error_text(params: dict, translate) -> dict:
+    """Bản sao `params` với `error` đã dịch (nếu có)."""
+    if "error" not in params:
+        return params
+    return {**params, "error": error_text(params["error"], translate)}
+
+
 def evidence_detail_rows(event: dict | None, translate, format_ts) -> list[tuple[str, str, str]]:
     """(khoá_nhãn, giá_trị, nhóm). Nhóm để giao diện vẽ tiêu đề phân cách."""
     if not event:
@@ -298,6 +318,18 @@ class EvidenceSearchSession:
         self.state = SEARCH_ERROR
         self.error = "not_connected"
 
+    def connection_lost(self) -> bool:
+        """Mất kết nối khi một trang ĐÃ GỬI còn chờ (Sprint 5): kết thúc bằng
+        lỗi, không treo "Đang tìm…". Phản hồi đến muộn (nếu có) bị bỏ theo
+        `request_id`. True nếu có thứ gì đổi."""
+        if not self.pending:
+            return False
+        self.pending = False
+        self.active_request_id = ""
+        self.state = SEARCH_ERROR
+        self.error = ERROR_CONNECTION_LOST
+        return True
+
     # --- phản hồi ---
 
     def owns(self, request_id) -> bool:
@@ -394,6 +426,15 @@ class EvidenceDetailRequest:
         self.active_request_id = ""
         self.state = DETAIL_NOT_SENT
         self.error = "not_connected"
+
+    def connection_lost(self) -> bool:
+        """Mất kết nối khi chi tiết còn chờ: thất bại có tên (Sprint 5)."""
+        if self.state != DETAIL_PENDING or not self.active_request_id:
+            return False
+        self.active_request_id = ""
+        self.state = DETAIL_FAILED
+        self.error = ERROR_CONNECTION_LOST
+        return True
 
     def accept(self, payload: dict) -> bool:
         """True nếu đây là kết quả của yêu cầu hiện tại. `event` rỗng nghĩa là

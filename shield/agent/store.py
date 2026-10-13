@@ -542,6 +542,14 @@ class _Result:
         return iter(self._rows)
 
 
+class StoreLockTimeout(TimeoutError):
+    """Không lấy được khoá tiến trình của Store trong hạn đã cho (S5-R2).
+
+    Chỉ những lời gọi CÓ HẠN (`Store.add_audit_log_within`) mới ném lỗi này;
+    mọi người dùng khác của Store vẫn chờ khoá như cũ. Khi lỗi này được ném,
+    thao tác ghi được bảo vệ CHƯA chạy."""
+
+
 class _ThreadSafeConnection:
     """Bọc sqlite3.Connection bằng một khoá.
 
@@ -606,6 +614,18 @@ class _ThreadSafeConnection:
             return result
         finally:
             self._lock.release()
+
+    def acquire_lock(self, timeout_s: float) -> bool:
+        """Lấy khoá tiến trình với hạn (S5-R2). True = đang giữ (phải `release_lock`).
+
+        `timeout_s <= 0` là thử một lần không chờ. Không đổi gì với người dùng
+        khác của khoá: chỉ người gọi hàm này có hạn."""
+        if timeout_s <= 0:
+            return self._lock.acquire(blocking=False)
+        return self._lock.acquire(blocking=True, timeout=timeout_s)
+
+    def release_lock(self) -> None:
+        self._lock.release()
 
     def lock_snapshot(self) -> LockSnapshot:
         return self._lock.snapshot()
@@ -2404,6 +2424,25 @@ class Store:
                 (ts, action_id, json.dumps(params, sort_keys=True), result),
             )
             self._append_forensic_record(ts, "audit", {"action_id": action_id, "params": params, "result": result})
+
+    def add_audit_log_within(self, timeout_s: float, action_id: str, params: dict, result: str,
+                             *, on_locked=None) -> None:
+        """`add_audit_log` nhưng CHỜ KHOÁ TIẾN TRÌNH CÓ HẠN (S5-R2).
+
+        Không lấy được khoá trong `timeout_s` -> `StoreLockTimeout`, và KHÔNG ghi
+        gì (cũng không ghi về sau). Lấy được -> gọi `on_locked()` (báo "đang
+        ghi"), rồi ghi đúng như `add_audit_log` dưới cùng khoá đó (RLock: khối
+        `with self.conn` bên trong lấy lại khoá theo kiểu đệ quy, nên giao dịch
+        và kỷ luật khoá không đổi). Hạn chỉ áp cho việc CHỜ khoá; một lần ghi đã
+        bắt đầu chạy tới hết (chờ khoá SQLite theo `busy_timeout`, fsync)."""
+        if not self.conn.acquire_lock(timeout_s):
+            raise StoreLockTimeout(f"store lock not acquired within {timeout_s:.3f}s")
+        try:
+            if on_locked is not None:
+                on_locked()
+            self.add_audit_log(action_id, params, result)
+        finally:
+            self.conn.release_lock()
 
     def _append_forensic_record(self, ts: float, category: str, payload: dict) -> str:
         # Chuỗi chống giả mạo phải BỀN: ngay sau commit chứa bản ghi này, một
