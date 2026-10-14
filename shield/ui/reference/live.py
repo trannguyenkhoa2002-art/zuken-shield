@@ -24,7 +24,7 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QMetaObject, QObject, Qt, QTimer, Signal, Slot
 
 from shield.ui.event_catalog import (
     CAT_AUTH,
@@ -35,7 +35,11 @@ from shield.ui.event_catalog import (
     CAT_PROCESSES,
     CAT_SHIELD,
     CAT_SYSTEM,
+    KIND_CATEGORY,
+    CatalogEntry,
+    category_key,
     category_of,
+    display_value,
     kind_name_key,
 )
 from shield.ui.evidence_view import (
@@ -60,7 +64,14 @@ from shield.ui.evidence_view import (
 )
 from shield.ui.i18n import STRINGS, t
 from shield.ui.reference import tokens as tk
-from shield.ui.timeline_view import TIME_MISSING, TIME_OK, format_time, time_state
+from shield.ui.timeline_view import (
+    TARGET_EVENT,
+    TARGET_INCIDENT,
+    TIME_MISSING,
+    TIME_OK,
+    format_time,
+    time_state,
+)
 
 # --- agent connection states -----------------------------------------------------
 AGENT_UNKNOWN = "unknown"            # nothing checked yet
@@ -231,6 +242,72 @@ def inspector_content(state: str, event: dict | None, error: str = "") -> dict:
             "related": related, "copy_value": event_id,
             # B1-R1: navigation targets are data, never part of link markup.
             "link_targets": {"explorer": event_id, "incident": incidents[0] if incidents else ""}}
+
+
+def _event_shown(state: str, event: dict | None) -> bool:
+    return state == DETAIL_SHOWN and isinstance(event, dict) and bool(event)
+
+
+def timeline_content(state: str, event: dict | None, error: str = "") -> dict:
+    """Stage B2: what the approved Event Timeline panel says in live mode.
+
+    The Command Center holds only the bounded Recent Events list, which is NOT
+    an investigation timeline, so no activity strip is drawn from it. The panel
+    shows the selected event's two times (occurrence and received, never
+    merged) and offers the EXISTING Shield investigation timeline around it.
+    `anchor` is the verified detail record, or None when nothing may be opened.
+    """
+    scope = t("ref.timeline.scope")
+    if not _event_shown(state, event):
+        if state == DETAIL_PENDING:
+            lines = [t("ref.timeline.pending")]
+        elif state == DETAIL_IDLE:
+            lines = [t("ref.timeline.idle")]
+        else:
+            reasons = {DETAIL_NOT_FOUND: "ref.timeline.reason.not_found",
+                       "no_id": "ref.timeline.reason.no_id"}
+            reason = error or t(reasons.get(state, "ref.timeline.reason.failed"))
+            lines = [t("ref.timeline.unavailable_for").format(reason=reason)]
+        return {"text": "\n".join([*lines, scope]), "enabled": False,
+                "tip": t("ref.timeline.button_disabled"), "anchor": None}
+    assert event is not None
+    event_id = str(event.get("event_id", "") or "")
+    usable = time_state(event.get("ts")) == TIME_OK and bool(event_id)
+    lines = [
+        t("ref.timeline.selected").format(event=display_value(event_id) if event_id else "—"),
+        t("ref.timeline.occurred").format(time=full_time(event.get("ts"))),
+        t("ref.timeline.received").format(
+            time=full_time(event.get("ts_ingested"), zero_is_missing=True)),
+        t("ref.timeline.open_hint") if usable else t("ref.timeline.no_time"),
+        scope,
+    ]
+    return {"text": "\n".join(lines), "enabled": usable,
+            "tip": t("ref.timeline.button") if usable else t("ref.timeline.button_disabled"),
+            "anchor": dict(event) if usable else None}
+
+
+def catalog_content(state: str, event: dict | None) -> dict:
+    """Stage B2: the approved Top Event Types panel in live mode.
+
+    No counts are shown — Shield has no type-count query, and the 100/500-row
+    Recent Events sample must not be presented as one. The panel names the
+    selected event's catalog category and raw `kind` and hands that type to the
+    EXISTING Event Catalog of the full Shield window. `target` is
+    `(kind, source)` verbatim, or None when there is nothing to open.
+    """
+    head = t("ref.types.counts_unavailable")
+    kind = str((event or {}).get("kind", "") or "") if _event_shown(state, event) else ""
+    if not kind:
+        return {"text": "\n".join([head, t("ref.types.select_hint")]), "enabled": False,
+                "tip": t("ref.types.tip_disabled"), "target": None}
+    assert event is not None
+    source = str(event.get("source", "") or "")
+    category = t(category_key(category_of(kind)))
+    known = kind in KIND_CATEGORY
+    lines = [head, t("ref.types.selected").format(category=category, kind=display_value(kind)),
+             t("ref.types.open_hint") if known else t("ref.types.unclassified_hint")]
+    return {"text": "\n".join(lines), "enabled": True, "tip": t("ref.types.tip"),
+            "target": (kind, source)}
 
 
 class LiveBinding(QObject):
@@ -557,6 +634,45 @@ def _default_main_window_factory():
     return window
 
 
+def _investigation_open(tab, target: str, key: str) -> bool:
+    """True when the existing timeline already shows (or is loading) exactly
+    this incident / this around-event view: a repeated click only reveals it.
+    An idle, refused or failed one may be opened again (retry)."""
+    model = getattr(getattr(tab, "timeline", None), "model", None)
+    if model is None or not key or model.target != target:
+        return False
+    if target == TARGET_INCIDENT:
+        same, session = model.incident_id == key, model.linked
+    else:
+        same, session = str((model.anchor or {}).get("event_id", "") or "") == key, model.nearby
+    return bool(same) and session.state not in (SEARCH_IDLE, SEARCH_ERROR)
+
+
+def _open_detail(tab, event_id: str) -> None:
+    """The selected event in the existing Inspector, unless it is already the
+    one shown or being fetched there (no duplicate detail request)."""
+    detail = getattr(tab, "_detail", None)
+    if not event_id or (detail is not None and detail.event_id == event_id
+                        and detail.state in (DETAIL_PENDING, DETAIL_SHOWN)):
+        return
+    tab.open_event(event_id)
+
+
+def _incident_outcome(tab, incident_id: str) -> str:
+    """Notice after an incident handoff, from the existing investigation
+    context (read-only). Query failures of the bounded search arrive later and
+    are shown by the existing timeline status in that window."""
+    name = display_value(incident_id)
+    context = getattr(tab, "_context", None)
+    if context is not None and getattr(context, "incident_id", None) == incident_id:
+        if context.lookup_error:
+            return t("ref.nav.incident_unreadable").format(incident=name, error=context.lookup_error)
+        if context.refused:
+            key = "ref.nav.incident_missing" if context.record is None else "ref.nav.incident_no_time"
+            return t(key).format(incident=name)
+    return t("ref.nav.opened_incident").format(incident=name)
+
+
 class _ConnectionGate(QObject):
     """B1-R2: the ONLY receiver of one launched window's connection signal.
 
@@ -585,6 +701,18 @@ class _ConnectionGate(QObject):
         if navigator is not None and not self.retired:
             navigator._on_gate_status(self, bool(connected))
 
+    @Slot()
+    def recheck(self) -> None:
+        """Stage B2 (B1 race): the window's client may have reported "connected"
+        while the window was still being built — before this gate subscribed —
+        so that notification reached only the window itself. Posted to the GUI
+        thread AFTER the subscription, this runs after any such earlier queued
+        notification has updated the window's own state, and lets the navigator
+        re-validate exactly like a notification of this lifetime would."""
+        navigator = self._navigator()
+        if navigator is not None and not self.retired:
+            navigator._on_gate_recheck(self)
+
 
 class ShieldNavigator(QObject):
     """Opens existing Shield screens on user request. Nothing is pre-built.
@@ -610,6 +738,10 @@ class ShieldNavigator(QObject):
         self._gate: _ConnectionGate | None = None   # that client's connection receiver
         self._close_seen = False
         self._queued: list = []
+        # B2-R1: identity of the LATEST accepted navigation request. Each queued
+        # action carries the intent it belongs to and runs only while that is
+        # still the latest one.
+        self._intent = 0
         self._wait = QTimer(self)
         self._wait.setSingleShot(True)
         self._wait.setInterval(CONNECT_WAIT_MS)
@@ -729,7 +861,10 @@ class ShieldNavigator(QObject):
         if attr is None:
             return False
         window = self._main()
-        return bool(window is not None and self._show_page(window, attr))
+        if window is None or not self._show_page(window, attr):
+            return False
+        self._supersede()                    # B2-R1: newer navigation; nothing older may run later
+        return True
 
     def open_event(self, event_id: str) -> bool:
         """Expert Evidence + its own Event Inspector request for this event."""
@@ -740,30 +875,150 @@ class ShieldNavigator(QObject):
         self._when_connected(window, lambda: window.evidence_tab.open_event(event_id))
         return True
 
-    def open_incident(self, incident_id: str) -> bool:
-        """Existing investigation path: incident timeline in Expert Evidence."""
+    def open_incident(self, incident_id: str, event_id: str = "") -> bool:
+        """Existing investigation path: incident timeline in Expert Evidence.
+
+        Stage B2: the event the user started from (`event_id`) is opened in the
+        same window's Event Inspector, a repeated request for the investigation
+        already open there is not relaunched, and the outcome of the stored
+        record read (not found / unreadable / no usable time) is reported."""
         incident_id = str(incident_id or "").strip()
+        event_id = str(event_id or "").strip()
         window = self._main() if incident_id else None
         if window is None or not self._show_page(window, "evidence_tab"):
             return False
-        self._when_connected(window, lambda: window.open_incident_timeline(incident_id))
+        self._when_connected(window, lambda: self._run_incident(window, incident_id, event_id))
         return True
+
+    def open_around(self, event: dict) -> bool:
+        """Stage B2: the EXISTING investigation timeline around one event (the
+        verified detail record), plus that event in the same Inspector. An
+        event without a usable occurrence time is refused here: no window is
+        guessed and nothing is sent (the timeline itself refuses it too)."""
+        anchor = dict(event) if isinstance(event, dict) else {}
+        event_id = str(anchor.get("event_id", "") or "")
+        if not event_id or time_state(anchor.get("ts")) != TIME_OK:
+            self.message.emit(t("ref.nav.around_refused"))
+            return False
+        window = self._main()
+        if window is None or not self._show_page(window, "evidence_tab"):
+            return False
+        self._when_connected(window, lambda: self._run_around(window, anchor, event_id))
+        return True
+
+    def open_catalog(self, kind: str, source: str = "") -> bool:
+        """Stage B2: the EXISTING Dynamic Event Catalog, on this event type.
+
+        The category is selected at once (UI only); the catalog's own "Show
+        events" search runs once the window is connected. Values are passed
+        verbatim — the catalog sends them without trimming (§9.3)."""
+        kind = kind if isinstance(kind, str) else ""
+        source = source if isinstance(source, str) else ""
+        window = self._main() if kind else None
+        if window is None or not self._show_page(window, "evidence_tab"):
+            return False
+        if self._select_catalog(window, kind, source) is None:
+            self._supersede()               # B2-R1: still the newest navigation
+            self.message.emit(t("ref.nav.catalog_not_listed").format(kind=display_value(kind)))
+            return True                     # category shown; nothing to search
+        self._when_connected(window, lambda: self._run_catalog(window, kind, source))
+        return True
+
+    # --- Stage B2 handoff steps (run on the CURRENT window only, see _on_gate_status) --
+
+    @staticmethod
+    def _select_catalog(window, kind: str, source: str) -> Any:
+        """Select the catalog entry in the existing widgets; the entry or None.
+
+        Exact `(kind, source)` when that window's catalog lists it, otherwise
+        the `(kind, any source)` entry; None when the type is not listed (an
+        unknown kind that window has not observed) — only its category is shown."""
+        tab = window.evidence_tab
+        tab.category_combo.setCurrentIndex(max(0, tab.category_combo.findData(category_of(kind))))
+        entries = list(tab._kind_entries)
+        candidates = ([CatalogEntry(kind, source)] if source else []) + [CatalogEntry(kind)]
+        for entry in candidates:
+            if entry in entries:
+                tab.kind_combo.setCurrentIndex(entries.index(entry))
+                return entry
+        return None
+
+    def _run_catalog(self, window, kind: str, source: str) -> None:
+        entry = self._select_catalog(window, kind, source)
+        if entry is None:
+            self.message.emit(t("ref.nav.catalog_not_listed").format(kind=display_value(kind)))
+            return
+        window.evidence_tab.search_catalog_entry()
+        if entry.source:
+            text = t("ref.nav.catalog_exact").format(kind=display_value(kind), source=display_value(source))
+        elif source:
+            text = t("ref.nav.catalog_any_source").format(kind=display_value(kind), source=display_value(source))
+        else:
+            text = t("ref.nav.catalog_kind").format(kind=display_value(kind))
+        self.message.emit(text)
+
+    def _run_around(self, window, anchor: dict, event_id: str) -> None:
+        tab = window.evidence_tab
+        if _investigation_open(tab, TARGET_EVENT, event_id):
+            tab.reveal_investigation()
+            self.message.emit(t("ref.nav.already_open"))
+            return
+        opened = tab.timeline.open_around(anchor)
+        _open_detail(tab, event_id)
+        tab.reveal_investigation()
+        self.message.emit(t("ref.nav.opened_around").format(event=display_value(event_id)) if opened
+                          else t("ref.nav.around_refused"))
+
+    def _run_incident(self, window, incident_id: str, event_id: str) -> None:
+        tab = getattr(window, "evidence_tab", None)
+        if _investigation_open(tab, TARGET_INCIDENT, incident_id):
+            if tab is not None:
+                _open_detail(tab, event_id)
+                tab.reveal_investigation()
+            self.message.emit(t("ref.nav.already_open"))
+            return
+        window.open_incident_timeline(incident_id)
+        if tab is not None and event_id:
+            _open_detail(tab, event_id)
+        self.message.emit(_incident_outcome(tab, incident_id))
+
+    def _supersede(self) -> int:
+        """B2-R1: a newer navigation request was accepted. Any older pending
+        intent is dropped and its wait stopped BEFORE the new one acts, so no
+        queued notification, gate recheck or timeout can run, cancel or report
+        it later. Work that already ran is not undone."""
+        self._intent += 1
+        self._queued = []
+        self._wait.stop()
+        return self._intent
 
     def _when_connected(self, window, action) -> None:
         # The existing window owns its own client; a request sent before it is
         # connected would fail as "not sent". Run once connected, or give up.
+        intent = self._supersede()
         if getattr(window, "_connected", False):
             action()
             return
-        self._queued.append((self._token, action))
+        # Stage B2: ONE pending intent — the latest request replaces an older
+        # queued one, so an earlier click can never run after a newer one.
+        self._queued = [(self._token, intent, action)]
         self.message.emit(t("ref.nav.waiting"))
         self._wait.start()
+        if self._gate is not None:
+            QMetaObject.invokeMethod(self._gate, "recheck", Qt.ConnectionType.QueuedConnection)
 
     def _gate_is_current(self, gate: _ConnectionGate) -> bool:
         """Every condition is checked when the notification EXECUTES."""
         return (not self.closed and not gate.retired and gate is self._gate
                 and gate.generation == self._token and self.window is not None
                 and self._client is not None and gate.client() is self._client)
+
+    def _on_gate_recheck(self, gate: _ConnectionGate) -> None:
+        # Only the CURRENT window's own connection state counts, and only for
+        # the current gate: `_on_gate_status` re-checks gate identity,
+        # generation, client, closure and the pending intent's owner.
+        if self._gate_is_current(gate) and getattr(self.window, "_connected", False):
+            self._on_gate_status(gate, True)
 
     def _on_gate_status(self, gate: _ConnectionGate, connected: bool) -> None:
         # B1-R2: the notification is identified by the gate that received it —
@@ -778,8 +1033,9 @@ class ShieldNavigator(QObject):
             return                           # the window itself is not connected
         self._wait.stop()
         queued, self._queued = self._queued, []
-        for token, action in queued:
-            if token == gate.generation and self._gate_is_current(gate):
+        for token, intent, action in queued:
+            # Checked at execution: this lifetime's gate AND the latest intent.
+            if token == gate.generation and intent == self._intent and self._gate_is_current(gate):
                 action()
 
     def _give_up(self) -> None:

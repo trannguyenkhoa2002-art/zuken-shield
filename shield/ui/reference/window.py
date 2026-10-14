@@ -143,6 +143,12 @@ class ReferenceWindow(QWidget):
         binding.status_changed.connect(self.recent.set_status)
         binding.detail_changed.connect(
             lambda state, event, error: self.inspector.show_content(inspector_content(state, event, error)))
+        # Stage B2: the Timeline and Top Event Types panels follow the SAME
+        # detail state (selection by event ID, stale replies already rejected).
+        binding.detail_changed.connect(self._on_detail_b2)
+        self.timeline.expand_btn.clicked.connect(self._open_around)
+        self.top_types.activated.connect(self._open_catalog)
+        self._on_detail_b2("idle", None, "")
         self.recent.row_selected.connect(binding.select)
         self.recent.more_requested.connect(binding.load_more)
         self.recent.toggle.toggled.connect(self._live_toggled)
@@ -192,7 +198,31 @@ class ReferenceWindow(QWidget):
 
     def _open_incident(self, incident_id: str) -> None:
         if self.navigator is not None:
-            self.navigator.open_incident(incident_id)
+            # The event the link was shown for (same content dict as the link).
+            event_id = getattr(self.inspector, "_link_targets", {}).get("explorer", "")
+            self.navigator.open_incident(incident_id, event_id)
+
+    # --- Stage B2: investigation handoffs -----------------------------------------
+
+    def _on_detail_b2(self, state: str, event, error: str) -> None:
+        from shield.ui.reference.live import catalog_content, timeline_content
+
+        timeline = timeline_content(state, event, error)
+        self._around_anchor = timeline["anchor"]
+        self.timeline.set_live_state(timeline["text"], timeline["enabled"], timeline["tip"])
+        catalog = catalog_content(state, event)
+        self._catalog_target = catalog["target"]
+        self.top_types.set_live_state(catalog["text"], catalog["enabled"], catalog["tip"])
+
+    def _open_around(self) -> None:
+        anchor = getattr(self, "_around_anchor", None)
+        if self.navigator is not None and anchor is not None:
+            self.navigator.open_around(anchor)
+
+    def _open_catalog(self) -> None:
+        target = getattr(self, "_catalog_target", None)
+        if self.navigator is not None and target is not None:
+            self.navigator.open_catalog(*target)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """B1-R3: retire dashboard work BEFORE stopping owned clients, once.

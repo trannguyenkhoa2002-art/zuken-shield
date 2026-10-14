@@ -3008,6 +3008,114 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Cửa sổ Shield chưa kết nối được agent — chưa mở được event.",
         "The Shield window could not reach the agent — the event was not opened.",
     ),
+    # --- Stage B2: investigation handoffs --------------------------------------------
+    "ref.nav.around_refused": (
+        "Không mở được dòng thời gian quanh event này: event không có thời điểm xảy ra dùng được. Không gửi gì.",
+        "The timeline around this event cannot be opened: it has no usable occurrence time. Nothing was sent.",
+    ),
+    "ref.nav.catalog_not_listed": (
+        "Danh mục event: loại {kind} chưa có trong danh mục của Shield (danh mục gồm các loại đã biết và"
+        " các loại cửa sổ đó đã thấy). Đã mở nhóm của nó; không gửi tìm kiếm nào.",
+        "Event Catalog: type {kind} is not listed in Shield's catalog yet (it lists known types and the"
+        " types that window has seen). Its category is shown; no search was sent.",
+    ),
+    "ref.nav.catalog_exact": (
+        "Đã mở trong ứng dụng Shield đầy đủ: tìm theo danh mục event cho {kind} từ nguồn {source}.",
+        "Opened in the full Shield application: Event Catalog search for {kind} from {source}.",
+    ),
+    "ref.nav.catalog_any_source": (
+        "Đã mở trong ứng dụng Shield đầy đủ: tìm theo danh mục event cho {kind} từ mọi nguồn"
+        " (nguồn {source} chưa có trong danh mục đó).",
+        "Opened in the full Shield application: Event Catalog search for {kind} from any source"
+        " (source {source} is not listed in that catalog yet).",
+    ),
+    "ref.nav.catalog_kind": (
+        "Đã mở trong ứng dụng Shield đầy đủ: tìm theo danh mục event cho {kind}.",
+        "Opened in the full Shield application: Event Catalog search for {kind}.",
+    ),
+    "ref.nav.already_open": (
+        "Đã mở sẵn trong ứng dụng Shield đầy đủ — không mở lại.",
+        "Already open in the full Shield application — not opened again.",
+    ),
+    "ref.nav.opened_around": (
+        "Đã mở trong ứng dụng Shield đầy đủ: dòng thời gian quanh event {event}.",
+        "Opened in the full Shield application: timeline around event {event}.",
+    ),
+    "ref.nav.opened_incident": (
+        "Đã mở trong ứng dụng Shield đầy đủ: cuộc điều tra sự cố {incident}.",
+        "Opened in the full Shield application: investigation of incident {incident}.",
+    ),
+    "ref.nav.incident_missing": (
+        "Sự cố {incident}: không tìm thấy bản ghi đã lưu. Không gửi tìm kiếm dòng thời gian nào.",
+        "Incident {incident}: no stored record was found. No timeline search was sent.",
+    ),
+    "ref.nav.incident_no_time": (
+        "Sự cố {incident}: bản ghi đã lưu không có mốc thời gian dùng được. Không gửi tìm kiếm dòng thời gian nào.",
+        "Incident {incident}: the stored record has no usable time. No timeline search was sent.",
+    ),
+    "ref.nav.incident_unreadable": (
+        "Sự cố {incident}: không đọc được bản ghi đã lưu ({error}). Không gửi tìm kiếm dòng thời gian nào.",
+        "Incident {incident}: its stored record could not be read ({error}). No timeline search was sent.",
+    ),
+    "ref.timeline.idle": (
+        "Chọn một event để mở dòng thời gian điều tra của Shield quanh event đó.",
+        "Select an event to open Shield's investigation timeline around it.",
+    ),
+    "ref.timeline.pending": ("Đang tải event đã chọn…", "Loading the selected event…"),
+    "ref.timeline.unavailable_for": (
+        "Không có dòng thời gian cho lựa chọn này: {reason}",
+        "Timeline unavailable for this selection: {reason}",
+    ),
+    "ref.timeline.reason.not_found": ("agent không có event này", "the agent has no such event"),
+    "ref.timeline.reason.no_id": ("dòng này không có mã event", "the row has no event ID"),
+    "ref.timeline.reason.failed": ("không tải được event", "the event could not be loaded"),
+    "ref.timeline.selected": ("Event đã chọn: {event}", "Selected event: {event}"),
+    "ref.timeline.occurred": ("Thời điểm xảy ra: {time}", "Occurred: {time}"),
+    "ref.timeline.received": ("Shield nhận lúc: {time}", "Received by Shield: {time}"),
+    "ref.timeline.open_hint": (
+        "⤢  Mở dòng thời gian điều tra quanh event này trong ứng dụng Shield đầy đủ.",
+        "⤢  Open the investigation timeline around this event in the full Shield application.",
+    ),
+    "ref.timeline.no_time": (
+        "Không có thời điểm xảy ra dùng được — không có dòng thời gian quanh event này; không gửi gì.",
+        "No usable occurrence time — no timeline around this event is available; nothing is sent.",
+    ),
+    "ref.timeline.scope": (
+        "Bảng điều khiển không dựng dòng thời gian từ danh sách Recent Events có giới hạn (tối đa 500"
+        " dòng). Dòng thời gian điều tra của Shield cũng có giới hạn và tự nói khi chưa đầy đủ.",
+        "The Command Center does not build a timeline from the bounded Recent Events list (at most 500"
+        " rows). Shield's investigation timeline is bounded too and says when it is incomplete.",
+    ),
+    "ref.timeline.button": (
+        "Mở dòng thời gian quanh event này trong ứng dụng Shield đầy đủ (cửa sổ có giới hạn; không phải"
+        " toàn bộ cuộc điều tra).",
+        "Open the timeline around this event in the full Shield application (bounded window; not a"
+        " complete investigation).",
+    ),
+    "ref.timeline.button_disabled": (
+        "Chọn một event có thời điểm xảy ra dùng được để mở dòng thời gian của nó.",
+        "Select an event with a usable occurrence time to open its timeline.",
+    ),
+    "ref.types.counts_unavailable": ("Shield không có số đếm theo loại.", "No type counts in Shield."),
+    "ref.types.select_hint": (
+        "Chọn một event để mở loại của nó trong danh mục event.",
+        "Select an event to open its type in the Event Catalog.",
+    ),
+    "ref.types.selected": ("{category}: {kind}", "{category}: {kind}"),
+    "ref.types.open_hint": ("Bấm để xem trong danh mục Shield.", "Click to show it in the Shield catalog."),
+    "ref.types.unclassified_hint": ("Loại chưa phân loại.", "Unclassified type."),
+    "ref.types.tip": (
+        "Mở danh mục event ĐÃ CÓ trong ứng dụng Shield đầy đủ ở loại này (đúng nguồn nếu danh mục đó đã"
+        " liệt kê, nếu không thì mọi nguồn) và chạy tìm kiếm có giới hạn của nó. Không tính số đếm nào.",
+        "Opens the existing Event Catalog in the full Shield application on this type (the exact source when"
+        " that catalog lists it, otherwise any source) and runs its bounded search. No counts are computed.",
+    ),
+    "ref.types.tip_disabled": (
+        "Shield không có truy vấn đếm theo loại; danh sách Recent Events là một mẫu có giới hạn và không"
+        " được đếm. Chọn một event để mở loại của nó trong danh mục event đã có.",
+        "Shield has no type-count query; the Recent Events list is a bounded sample and is not counted."
+        " Select an event to open its type in the existing Event Catalog.",
+    ),
     "ref.search.unavailable": (
         "Tìm kiếm ở thanh trên chưa được nối trong phiên bản này.",
         "The header search is not connected in this version.",

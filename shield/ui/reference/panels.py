@@ -1024,6 +1024,17 @@ class TimelinePanel(Panel):
             button.setToolTip(button_tip)
         self.update()
 
+    def set_live_state(self, text: str, can_open: bool, open_tip: str) -> None:
+        """Stage B2: the same text area, plus the approved expand button as the
+        handoff to the existing investigation timeline (enabled only when there
+        is something that may be opened). No activity tracks are drawn."""
+        self._unavailable = text
+        self.setAccessibleName(text)
+        self.expand_btn.setEnabled(bool(can_open))
+        self.expand_btn.setToolTip(open_tip)
+        self.expand_btn.setAccessibleName(open_tip)
+        self.update()
+
     def paint_content(self, p: QPainter) -> None:
         if self._unavailable is not None:
             p.setPen(QColor(tk.TEXT_DIM))
@@ -1275,18 +1286,47 @@ class InspectorPanel(Panel):
 
 
 class TopTypesPanel(Panel):
+    activated = Signal()          # Stage B2: open the selected type in the catalog
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, radius=8)
         self.title = panel_title("TOP EVENT TYPES", self)
         self.setAccessibleName("Top event types (synthetic): " + ", ".join(
             f"{name} {pct}%" for name, pct, _c in synthetic.TOP_TYPES))
         self._unavailable: str | None = None
+        self._can_open = False
 
     def set_unavailable(self, text: str, tooltip: str) -> None:
         self._unavailable = text
         self.setToolTip(tooltip)
         self.setAccessibleName(f"Top event types: {text}")
         self.update()
+
+    def set_live_state(self, text: str, can_open: bool, tooltip: str) -> None:
+        """Stage B2: still no counts; the text names the selected event's
+        catalog type and the panel becomes activatable (click, Enter, Space)
+        only when that type can be handed to the existing catalog."""
+        self.set_unavailable(text, plain_tip(tooltip))
+        self._can_open = bool(can_open)
+        if self._can_open:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        else:
+            self.unsetCursor()
+            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._can_open and event.button() == Qt.MouseButton.LeftButton \
+                and self.rect().contains(event.position().toPoint()):
+            self.activated.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._can_open and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.activated.emit()
+            return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, _event) -> None:  # noqa: N802
         self.title.setGeometry(23, 12, 220, 22)
@@ -1302,6 +1342,9 @@ class TopTypesPanel(Panel):
             p.setFont(font(13))
             p.drawText(QRectF(170, 46, self.width() - 186, 120),
                        Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap, self._unavailable)
+            if self._can_open and self.hasFocus():      # keyboard focus is visible
+                p.setPen(QPen(QColor(tk.SKY), 1))
+                p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 7, 7)
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         c = QPointF(87, 106)
