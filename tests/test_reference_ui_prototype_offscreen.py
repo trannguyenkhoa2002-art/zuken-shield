@@ -39,12 +39,25 @@ def _imports(path: Path) -> set[str]:
     return names
 
 
+# Stage B1 (Task 053) integrates the approved window with EXISTING UI code only.
+# Pure, Qt-free view-models are allowed everywhere in the package; the two
+# existing integration points are allowed only where they are needed. Backend,
+# database, socket, subprocess and network modules stay banned.
+ALLOWED_EVERYWHERE = {"shield.ui.reference", "shield.ui.event_catalog", "shield.ui.evidence_view",
+                      "shield.ui.timeline_view", "shield.ui.i18n"}
+ALLOWED_IN = {
+    "__main__.py": {"shield.ui.client"},             # existing IPC client, live mode only
+    "live.py": {"shield.ui.__main__", "shield.ui.theme"},  # existing screens, on demand
+}
+
+
 def test_prototype_imports_nothing_from_the_backend():
-    allowed_shield = {"shield.ui.reference"}
     for path in sorted(PKG.glob("*.py")):
+        allowed = ALLOWED_EVERYWHERE | ALLOWED_IN.get(path.name, set())
         for name in _imports(path):
             if name.startswith("shield"):
-                assert any(name == a or name.startswith(a + ".") for a in allowed_shield), (path, name)
+                assert any(name == a or name.startswith(a + ".") for a in allowed), (path, name)
+                assert not name.startswith(("shield.agent", "shield.evidence")), (path, name)
             for banned in ("sqlite3", "socket", "subprocess", "requests", "urllib", "http"):
                 assert name != banned and not name.startswith(banned + "."), (path, name)
 

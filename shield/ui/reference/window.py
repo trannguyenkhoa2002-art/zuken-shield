@@ -4,9 +4,17 @@ Composition and proportions follow the reference at 1536 × 1024 exactly (see
 `tokens.GEOMETRY`). At other sizes the left rail and the right column keep their
 reference widths, the centre column takes the extra width, and the globe takes
 the extra height: the panels never move relative to each other.
+
+Stage B1: `mode="live"` binds the approved widgets to the existing Shield IPC
+through `live.LiveBinding` (Recent Events, Event Inspector, agent status) and
+`live.ShieldNavigator` (existing Shield screens). Everything without an
+authoritative source shows a truthful "not available" state instead of the
+synthetic sample. `mode="synthetic"` (default) is the unchanged Stage A preview.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
@@ -28,9 +36,20 @@ from shield.ui.reference.panels import (
 )
 
 
+MODE_SYNTHETIC = "synthetic"
+MODE_LIVE = "live"
+
+
 class ReferenceWindow(QWidget):
-    def __init__(self, *, animate: bool = True) -> None:
+    def __init__(self, *, animate: bool = True, mode: str = MODE_SYNTHETIC, client=None,
+                 navigator=None, agent_error: str = "") -> None:
         super().__init__()
+        if mode not in (MODE_SYNTHETIC, MODE_LIVE):
+            raise ValueError(f"unknown mode {mode!r}")
+        self.mode = mode
+        self.client = client
+        self.binding: Any = None        # live.LiveBinding in live mode
+        self.navigator = navigator
         self.setWindowTitle("Zuken Shield — visual prototype (synthetic data)")
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setMinimumSize(1280, 800)
@@ -65,10 +84,140 @@ class ReferenceWindow(QWidget):
         self.rail.items["Overview"].setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         QTimer.singleShot(0, self.setFocus)
+        if mode == MODE_LIVE:
+            self._bind_live(agent_error)
+
+    # --- Stage B1 real-data mode ------------------------------------------------
+
+    def _bind_live(self, agent_error: str) -> None:
+        from shield.ui.i18n import t
+        from shield.ui.reference.live import (
+            AGENT_CONNECTING,
+            AGENT_ERROR,
+            AGENT_UNKNOWN,
+            LiveBinding,
+            ShieldNavigator,
+            inspector_content,
+        )
+
+        self.setWindowTitle(t("ref.window.title_live"))
+        self.toast.setTextFormat(Qt.TextFormat.PlainText)   # B1-R1: notices may carry error text
+        self.topbar.set_marker_enabled(False)
+        # The globe stays decorative. The approved callout cards remain as EMPTY,
+        # non-interactive glass (Task 054, option B): their sample titles,
+        # addresses and counts would imply real, geolocated events.
+        self.globe.set_callouts_decorative()
+        self.globe.setToolTip(t("ref.globe.decorative"))
+        self.globe.setAccessibleName(t("ref.globe.decorative"))
+        unavailable, unavailable_tip = t("ref.metric.unavailable"), t("ref.metric.unavailable_tip")
+        for card in self.cards:
+            card.set_unavailable(unavailable, unavailable_tip)
+        self.timeline.set_unavailable(t("ref.timeline.unavailable"), unavailable_tip)
+        self.top_types.set_unavailable(t("ref.types.unavailable"), unavailable_tip)
+        self.recent.set_live_mode(tab_tip=t("ref.recent.tab_unavailable"),
+                                  toggle_tip=t("ref.recent.toggle_tip"),
+                                  pause_tip=t("ref.recent.pause_unavailable"))
+        self.inspector.set_live_mode(details_label=t("ref.inspector.details"),
+                                     related_title=t("ref.inspector.related"),
+                                     disabled_tip=t("ref.nav.unavailable").format(name="—"))
+        self.inspector.show_content(inspector_content("idle", None))
+        if self.navigator is None:
+            self.navigator = ShieldNavigator(parent=self)
+        self.navigator.message.connect(self._notice)
+        for name in self.rail.items:
+            if name != "Overview":
+                self.rail.set_item_tooltip(
+                    name, t("ref.nav.full_app").format(name=name) if self.navigator.available(name)
+                    else t("ref.nav.unavailable").format(name=name))
+        self.topbar.gear.setToolTip(t("ref.nav.full_app").format(name="Settings"))
+        self.topbar.bell.setToolTip(t("ref.nav.unavailable").format(name=t("ref.notifications.unavailable")))
+        self.topbar.search.setToolTip(t("ref.search.unavailable"))
+        self.topbar.search.returnPressed.connect(lambda: self._notice(t("ref.search.unavailable")))
+        self.topbar.gear.clicked.connect(lambda: self._navigate("Settings"))
+        self.topbar.bell.clicked.connect(
+            lambda: self._notice(t("ref.nav.unavailable").format(name=t("ref.notifications.unavailable"))))
+
+        binding = self.binding = LiveBinding(self.client if self.client is not None else _NoClient(), parent=self)
+        binding.agent_changed.connect(self._on_agent)
+        binding.rows_changed.connect(self.recent.set_rows)
+        binding.status_changed.connect(self.recent.set_status)
+        binding.detail_changed.connect(
+            lambda state, event, error: self.inspector.show_content(inspector_content(state, event, error)))
+        self.recent.row_selected.connect(binding.select)
+        self.recent.more_requested.connect(binding.load_more)
+        self.recent.toggle.toggled.connect(self._live_toggled)
+        self.recent.pause_btn.clicked.connect(binding.toggle_pause)
+        self.inspector.explorer_requested.connect(self._open_explorer)
+        self.inspector.incident_requested.connect(self._open_incident)
+        if agent_error or self.client is None:
+            binding.set_agent_state(AGENT_ERROR, agent_error)
+        else:
+            binding.attach(self.client)
+            binding.set_agent_state(AGENT_CONNECTING)
+        if binding.agent == AGENT_UNKNOWN:
+            binding.set_agent_state(AGENT_UNKNOWN)
+
+    def _live_toggled(self, on: bool) -> None:
+        from shield.ui.i18n import t
+
+        self.binding.set_live(on)
+        self.recent.pause_btn.setEnabled(on)
+        self.recent.pause_btn.setToolTip(t("ref.recent.pause_tip") if on else t("ref.recent.pause_unavailable"))
+
+    def _on_agent(self, state: str, detail: str) -> None:
+        from shield.ui.i18n import t
+
+        sub = detail if (state == "error" and detail) else t(f"ref.agent.{state}_sub") if state != "error" else ""
+        self.topbar.set_agent_state(state, t(f"ref.agent.{state}"), sub, t("ref.agent.tooltip"))
+        colours = {"connected": "#2fe3c6", "disconnected": "#f4615f", "error": "#f4615f"}
+        agent_tip = {"connected": t("ref.health.agent.connected")}.get(
+            state, t("ref.health.agent.down") if state in ("disconnected", "error") else t("ref.health.agent.unknown"))
+        self.health.set_live(
+            [colours.get(state, ""), "", "", "#2fe3c6"],
+            [agent_tip, t("ref.health.unknown_item").format(name="Database"),
+             t("ref.health.unknown_item").format(name="Audit"), t("ref.health.ui_running")],
+            t("ref.health.unmeasured"))
+
+    def _navigate(self, name: str) -> None:
+        from shield.ui.i18n import t
+
+        if self.navigator is not None and self.navigator.available(name):
+            self.navigator.open_page(name)
+        else:
+            self._notice(t("ref.nav.unavailable").format(name=name))
+
+    def _open_explorer(self, event_id: str) -> None:
+        if self.navigator is not None:
+            self.navigator.open_event(event_id)
+
+    def _open_incident(self, incident_id: str) -> None:
+        if self.navigator is not None:
+            self.navigator.open_incident(incident_id)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """B1-R3: retire dashboard work BEFORE stopping owned clients, once.
+        Order: binding (timers, pending selection/detail/search, owned signal
+        subscriptions, later sends) → navigator (queued intent, launched
+        window) → this window's client. Repeated close is harmless."""
+        if not getattr(self, "_retired", False):
+            self._retired = True
+            if self.binding is not None:
+                self.binding.retire()
+            if self.navigator is not None and hasattr(self.navigator, "close"):
+                self.navigator.close()
+            if self.client is not None and hasattr(self.client, "stop"):
+                self.client.stop()
+        super().closeEvent(event)
 
     def _unavailable(self, name: str) -> None:
         """Destinations that the prototype does not have say so — nothing is faked."""
-        self.toast.setText(f"{name} is not available in the Stage A visual prototype.")
+        if self.mode == MODE_LIVE:
+            self._navigate(name)
+            return
+        self._notice(f"{name} is not available in the Stage A visual prototype.")
+
+    def _notice(self, text: str) -> None:
+        self.toast.setText(text)
         self.toast.adjustSize()
         self.toast.move((self.width() - self.toast.width()) // 2, 86)
         self.toast.show()
@@ -107,3 +256,10 @@ class ReferenceWindow(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(tk.BG))
         p.end()
+
+
+class _NoClient:
+    """Stand-in when no IPC client could be created: every send is "not sent"."""
+
+    def send_command(self, _msg: dict) -> bool:
+        return False

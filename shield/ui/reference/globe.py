@@ -201,13 +201,33 @@ class Callout(QFrame):
                        round(y + 28 * scale - d / 2))
         self.disc.raise_()
 
+    decorative = False
+
+    def set_decorative(self) -> None:
+        """Empty, non-interactive glass card (live mode): every sample value is
+        removed and nothing can select, focus, hover-explain or activate it."""
+        self.decorative = True
+        for label in self._labels:
+            label.clear()
+            label.hide()
+        self.setToolTip("")
+        self.setAccessibleName("")
+        self.setAccessibleDescription("")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.clearFocus()
+        self.unsetCursor()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.disc.icon = None             # ring only: no event-type glyph
+        self.disc.update()
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+        if (not self.decorative and event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
             self.activated.emit(self.data.title)
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+        if not self.decorative and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self.activated.emit(self.data.title)
             event.accept()
         else:
@@ -217,7 +237,8 @@ class Callout(QFrame):
 class CalloutDisc(QWidget):
     def __init__(self, color: str, icon: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self.color, self.icon = color, icon
+        self.color = color
+        self.icon: str | None = icon
         self.setFixedSize(48, 48)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
@@ -236,8 +257,9 @@ class CalloutDisc(QWidget):
         p.setBrush(tint)
         p.setPen(QPen(tk.qc(self.color), 2.6))
         p.drawEllipse(c, 18, 18)
-        p.drawPixmap(QRectF(13, 13, 22, 22).toRect(),
-                     icon_pixmap(self.icon, self.color, 22, stroke=2.2, dpr=2.0))
+        if self.icon:
+            p.drawPixmap(QRectF(13, 13, 22, 22).toRect(),
+                         icon_pixmap(self.icon, self.color, 22, stroke=2.2, dpr=2.0))
         p.end()
 
 
@@ -267,6 +289,15 @@ class GlobeView(QWidget):
         self._timer.setInterval(int(1000 / self.FPS))
         self._timer.timeout.connect(self._tick)
         self._animate = animate
+
+    def set_callouts_decorative(self) -> None:
+        """Stage B1 real-data mode (coordinator Task 054, option B): the four
+        callout cards stay at their approved positions as EMPTY decorative
+        glass — no title, address, count or event glyph — and cannot be
+        selected, focused or activated. They cover the artwork's callout
+        cut-outs exactly as in Stage A, so the globe layer is unchanged."""
+        for callout in self.callouts:
+            callout.set_decorative()
 
     # --- time -----------------------------------------------------------------
 

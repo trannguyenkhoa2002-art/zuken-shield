@@ -2850,6 +2850,179 @@ STRINGS: dict[str, tuple[str, str]] = {
         "SQLite báo database có lỗi cấu trúc.",
         "SQLite reported structural damage in the database.",
     ),
+    # --- Sprint 6 Stage B1: trung tâm điều tra (reference UI) nối dữ liệu agent ---
+    # Chỉ trạng thái TRUNG THỰC: đang kết nối / mất kết nối / lỗi / chưa có dữ
+    # liệu. Không câu nào được nói "an toàn" chỉ vì agent đang kết nối.
+    "ref.window.title_live": (
+        "Zuken Shield — trung tâm điều tra (dữ liệu agent; bảng điều khiển chỉ gửi truy vấn)",
+        "Zuken Shield — command center (agent data; dashboard queries only)",
+    ),
+    "ref.agent.unknown": ("Chưa rõ trạng thái agent", "Agent status unknown"),
+    "ref.agent.unknown_sub": ("Chưa kiểm tra", "Not checked yet"),
+    "ref.agent.connecting": ("Đang kết nối agent…", "Connecting to agent…"),
+    "ref.agent.connecting_sub": ("Socket cục bộ", "Local socket"),
+    "ref.agent.connected": ("Đã kết nối agent", "Agent connected"),
+    # B1-R5: the DASHBOARD sends queries only; the socket, the agent and the
+    # full Shield application are not made read-only by it.
+    "ref.agent.connected_sub": ("Bảng chỉ gửi truy vấn", "Dashboard queries only"),
+    "ref.agent.disconnected": ("Mất kết nối agent", "Agent disconnected"),
+    "ref.agent.disconnected_sub": ("Đang thử lại mỗi 2 giây", "Retrying every 2 s"),
+    "ref.agent.error": ("Lỗi kết nối agent", "Agent connection error"),
+    "ref.agent.tooltip": (
+        "Trạng thái kết nối tới agent Shield. Kết nối được KHÔNG có nghĩa là máy an toàn.\n"
+        "Bảng điều khiển chỉ gửi truy vấn tìm kiếm và xem chi tiết; agent ghi nhật ký kiểm toán "
+        "bắt buộc cho mỗi truy vấn.\n"
+        "Mở màn hình Shield từ đây sẽ mở ứng dụng Shield đầy đủ, với các chức năng sẵn có theo "
+        "quyền hiện có.",
+        "Connection to the Shield agent. Being connected does NOT mean the machine is secure.\n"
+        "This dashboard sends search and detail queries only; the agent records the required "
+        "audit of every query.\n"
+        "Opening Shield screens from here launches the full Shield application, with its existing "
+        "capabilities under existing permissions.",
+    ),
+    "ref.recent.status.waiting": ("Chờ kết nối agent", "Waiting for agent connection"),
+    "ref.recent.status.loading": ("Đang tải…", "Loading…"),
+    "ref.recent.status.complete": ("{rows} event · 24 giờ qua", "{rows} events · last 24 h"),
+    # B1-R6: a cursor after a full page does NOT prove another page exists.
+    "ref.recent.status.more": ("{rows} sự kiện · có thể còn kết quả", "{rows} events · more may be available"),
+    "ref.recent.status.budget": ("{rows} event · đã chạm trần hiển thị", "{rows} events · display cap reached"),
+    "ref.recent.status.refs_limited": (
+        "{rows} event · KHÔNG đầy đủ: chỉ xét {refs_limit} tham chiếu",
+        "{rows} events · INCOMPLETE: only {refs_limit} references examined",
+    ),
+    "ref.recent.status.error": ("Không tải được: {error}", "Could not load: {error}"),
+    "ref.recent.status.live": ("Trực tiếp · {rows} event", "Live · {rows} events"),
+    "ref.recent.status.live_evicted": (
+        "Trực tiếp · {rows} event · {evicted} event cũ đã rời bảng",
+        "Live · {rows} events · {evicted} older events left the table",
+    ),
+    "ref.recent.status.paused": (
+        "Tạm dừng · {hidden} event mới không hiện",
+        "Paused · {hidden} new events not shown",
+    ),
+    "ref.recent.status.stale": (
+        "Mất kết nối — các dòng có thể đã cũ",
+        "Disconnected — rows may be out of date",
+    ),
+    "ref.recent.empty.waiting": ("Chưa kết nối agent — chưa có dữ liệu.", "Agent not connected — no data yet."),
+    "ref.recent.empty.loading": ("Đang tải event…", "Loading events…"),
+    "ref.recent.empty.none": ("Không có event nào trong 24 giờ qua.", "No events in the last 24 hours."),
+    "ref.recent.empty.live": (
+        "Chưa có event mới kể từ khi bật Trực tiếp.", "No new events since Live was turned on.",
+    ),
+    "ref.recent.empty.error": (
+        "Không tải được event — điều này KHÔNG có nghĩa là không có event.",
+        "Events could not be loaded — this does NOT mean there are no events.",
+    ),
+    "ref.recent.tab_unavailable": (
+        "Bộ lọc nhóm chưa có trong phiên bản này.", "Category filters are not available in this version.",
+    ),
+    "ref.recent.toggle_tip": (
+        "Bật: hiện event mới từ agent. Tắt: tải lại event 24 giờ qua.",
+        "On: show new events pushed by the agent. Off: reload the last 24 hours.",
+    ),
+    "ref.recent.pause_tip": ("Tạm dừng / tiếp tục luồng trực tiếp", "Pause / resume the live stream"),
+    "ref.recent.pause_unavailable": (
+        "Chỉ dùng được khi đang ở chế độ Trực tiếp.", "Only available while Live is on.",
+    ),
+    "ref.recent.time_tip": ("Xảy ra: {occurred}\nNhận: {ingested}", "Occurred: {occurred}\nIngested: {ingested}"),
+    "ref.time.missing": ("thiếu", "missing"),
+    "ref.time.invalid": ("không hợp lệ", "invalid"),
+    "ref.time.not_recorded": ("không ghi lại", "not recorded"),
+    "ref.inspector.idle": ("Chưa chọn event", "No event selected"),
+    "ref.inspector.idle_detail": (
+        "Chọn một dòng trong Recent Events để xem chi tiết đã lưu.",
+        "Select a row in Recent Events to view its stored details.",
+    ),
+    "ref.inspector.pending": ("Đang tải event…", "Loading event…"),
+    "ref.inspector.not_found": ("Không có event này", "Event not found"),
+    "ref.inspector.not_found_detail": (
+        "Agent đã tra mã này: kho bằng chứng không có event đó.",
+        "The agent looked this ID up: the evidence store has no such event.",
+    ),
+    "ref.inspector.failed": ("Không tải được event", "Could not load event"),
+    "ref.inspector.failed_detail": (
+        "{error}. Đây là lỗi truy vấn, KHÔNG phải \"không có event\".",
+        "{error}. This is a query failure, NOT a missing event.",
+    ),
+    "ref.inspector.no_id": ("Dòng này không có mã event", "This row has no event ID"),
+    "ref.inspector.field.event_id": ("Mã event", "Event ID"),
+    "ref.inspector.field.occurred": ("Xảy ra lúc", "Occurred"),
+    "ref.inspector.field.ingested": ("Nhận lúc", "Ingested"),
+    "ref.inspector.field.kind": ("Loại", "Kind"),
+    "ref.inspector.field.source": ("Nguồn", "Source"),
+    "ref.inspector.field.origin": ("Máy gốc", "Origin"),
+    "ref.inspector.field.raw": ("Payload gốc", "Raw payload"),
+    "ref.inspector.raw_retained": ("Có lưu", "Retained"),
+    "ref.inspector.raw_not_retained": ("Không lưu", "Not retained"),
+    "ref.inspector.details": ("Chi tiết", "Details"),
+    "ref.inspector.details_not_retained": (
+        "Shield không giữ payload gốc của event này. Không có bản dựng lại.",
+        "Shield did not retain this event's raw payload. Nothing is reconstructed.",
+    ),
+    "ref.inspector.related": ("THÔNG TIN LIÊN KẾT", "RELATED INFORMATION"),
+    "ref.inspector.alerts": ("Alert liên kết", "Linked alerts"),
+    "ref.inspector.incidents": ("Sự cố liên kết", "Linked incidents"),
+    "ref.inspector.signature": ("Chữ ký", "Signature"),
+    "ref.inspector.explorer": ("Explorer", "Explorer"),
+    "ref.inspector.investigation": ("Điều tra", "Investigation"),
+    "ref.inspector.open": ("Mở", "Open"),
+    "ref.inspector.none_linked": ("Không có liên kết", "None linked"),
+    "ref.inspector.explorer_tip": (
+        "Mở event này trong Expert Evidence của ứng dụng Shield đầy đủ (Event Inspector có sẵn).",
+        "Open this event in Expert Evidence of the full Shield application (the existing Event Inspector).",
+    ),
+    "ref.inspector.investigation_tip": (
+        "Mở dòng thời gian điều tra của sự cố liên kết đầu tiên trong ứng dụng Shield đầy đủ: {incident}",
+        "Open the investigation timeline of the first linked incident in the full Shield application: {incident}",
+    ),
+    "ref.metric.unavailable": ("Chưa có dữ liệu", "Not available"),
+    "ref.metric.unavailable_tip": (
+        "Chỉ số này chưa được nối với dữ liệu agent trong phiên bản này. Không hiện số mẫu.",
+        "This metric is not connected to agent data in this version. No sample numbers are shown.",
+    ),
+    "ref.health.unmeasured": (
+        "Điểm sức khoẻ hệ thống chưa được đo trong phiên bản này.",
+        "A system health score is not measured in this version.",
+    ),
+    "ref.health.agent.connected": ("Agent: đã kết nối", "Agent: connected"),
+    "ref.health.agent.down": ("Agent: không kết nối", "Agent: not connected"),
+    "ref.health.agent.unknown": ("Agent: chưa rõ", "Agent: unknown"),
+    "ref.health.unknown_item": ("{name}: chưa rõ (không có nguồn dữ liệu)", "{name}: unknown (no data source)"),
+    "ref.health.ui_running": ("UI: đang chạy", "UI: running"),
+    "ref.timeline.unavailable": (
+        "Dòng thời gian hoạt động chưa được nối trong phiên bản này.",
+        "The activity timeline is not connected in this version.",
+    ),
+    "ref.types.unavailable": ("Chưa có dữ liệu", "Not available"),
+    "ref.nav.full_app": (
+        "{name} — mở ứng dụng Shield đầy đủ, với các chức năng sẵn có theo quyền hiện có.",
+        "{name} — opens the full Shield application, with its existing capabilities under existing permissions.",
+    ),
+    "ref.nav.unavailable": ("{name} chưa có trong phiên bản này.", "{name} is not available in this version."),
+    "ref.nav.failed": ("Không mở được cửa sổ Shield: {reason}", "Could not open the Shield window: {reason}"),
+    "ref.nav.waiting": (
+        "Đang chờ cửa sổ Shield kết nối agent…", "Waiting for the Shield window to connect to the agent…",
+    ),
+    "ref.nav.timeout": (
+        "Cửa sổ Shield chưa kết nối được agent — chưa mở được event.",
+        "The Shield window could not reach the agent — the event was not opened.",
+    ),
+    "ref.search.unavailable": (
+        "Tìm kiếm ở thanh trên chưa được nối trong phiên bản này.",
+        "The header search is not connected in this version.",
+    ),
+    "ref.notifications.unavailable": ("Thông báo", "Notifications"),
+    "ref.globe.decorative": (
+        "Hình minh hoạ — KHÔNG phải vị trí địa lý hay đường đi của sự kiện.",
+        "Decorative illustration — NOT the geographic location or route of any event.",
+    ),
+    "ref.error.audit_failed": (
+        "không ghi được nhật ký truy vấn — kết quả bị giữ lại (audit_failed)",
+        "the query audit log could not be written — results withheld (audit_failed)",
+    ),
+    "ref.error.query_failed": ("truy vấn thất bại (query_failed)", "the query failed (query_failed)"),
+    "ref.error.not_connected": ("chưa kết nối agent (not_connected)", "not connected to the agent (not_connected)"),
 }
 
 

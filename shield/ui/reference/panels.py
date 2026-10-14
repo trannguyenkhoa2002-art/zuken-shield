@@ -20,6 +20,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
+from PySide6.QtGui import Qt as GQt  # noqa: N814 — Qt namespace of QtGui (mightBeRichText)
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -34,6 +35,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -55,6 +57,37 @@ from shield.ui.reference.icons import icon_pixmap, paint_icon, qicon
 ASSETS = Path(__file__).resolve().parent / "assets"
 COLOR = {"orange": tk.ORANGE, "cyan": tk.CYAN, "blue": tk.BLUE, "red": tk.RED,
          "purple": tk.PURPLE, "green": tk.GREEN, "slate": "#7c86c4"}
+
+
+# Text colour of a truthful state line (Stage B1). Colour is never the only
+# signal: every state also has its own wording.
+TONE_COLOR = {"neutral": tk.TEXT_DIM, "pending": tk.SKY, "warning": tk.AMBER,
+              "critical": tk.RED, "ok": tk.CYAN_BRIGHT}
+AGENT_COLOR = {"connected": tk.CYAN_BRIGHT, "connecting": tk.AMBER, "disconnected": tk.RED,
+               "error": tk.RED, "unknown": tk.TEXT_DIM}
+
+
+def plain(widget: QLabel) -> QLabel:
+    """B1-R1: render a label's text LITERALLY. Qt's default AutoText would
+    interpret evidence such as `<b>RAW</b>` as markup and hide the tags."""
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    return widget
+
+
+def plain_tip(text: str) -> str:
+    """B1-R1: tooltip text shown literally. Qt renders a tooltip as rich text
+    when it *looks* like HTML, so such text is converted (escaped) first; text
+    that cannot be mistaken for markup is returned unchanged."""
+    text = str(text or "")
+    if GQt.mightBeRichText(text):
+        return GQt.convertFromPlainText(text, Qt.WhiteSpaceMode.WhiteSpacePre)
+    return text
+
+
+def _escape(text: str) -> str:
+    """Plain text for a rich-text label (link labels only)."""
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
 
 
 def font(size: float, weight: int = 400, family: str = tk.FONT, spacing: float = 0.0) -> QFont:
@@ -244,6 +277,28 @@ class TopBar(QWidget):
         self.min_btn.clicked.connect(self.minimize_requested)
         self.max_btn.clicked.connect(self.maximize_requested)
         self.close_btn.clicked.connect(self.close_requested)
+        self._marker_enabled = True
+
+    def set_marker_enabled(self, enabled: bool) -> None:
+        """The SYNTHETIC marker belongs to synthetic mode only (Stage B1)."""
+        self._marker_enabled = enabled
+        if not enabled:
+            self.marker.hide()
+
+    def set_agent_state(self, state: str, title: str, sub: str, tooltip: str = "") -> None:
+        """Truthful agent connectivity (Stage B1) — never a security verdict."""
+        colour = AGENT_COLOR.get(state, tk.TEXT_DIM)
+        self.agent_dot.setStyleSheet(f"background: {colour}; border-radius: 6px;")
+        plain(self.agent_title)
+        plain(self.agent_sub)        # may carry an error reason
+        # 11 px: the scope text ("Dashboard queries only") must fit before the bell.
+        self.agent_sub.setFont(font(11))
+        self.agent_title.setText(title)
+        self.agent_title.setStyleSheet(f"color: {colour}; background: transparent;")
+        self.agent_sub.setText(sub)
+        for widget in (self.agent_dot, self.agent_title, self.agent_sub):
+            widget.setToolTip(plain_tip(tooltip))
+        self.agent_title.setAccessibleName(f"{title}. {sub}")
 
     def resizeEvent(self, _event) -> None:  # noqa: N802
         w = self.width()
@@ -267,7 +322,7 @@ class TopBar(QWidget):
         self.max_btn.setGeometry(1441 + right, 24, 28, 28)
         self.close_btn.setGeometry(1484 + right, 24, 28, 28)
         hidden = self.marker.geometry().right() > 1120 + right
-        self.marker.setVisible(not hidden)
+        self.marker.setVisible(self._marker_enabled and not hidden)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -382,6 +437,10 @@ class NavRail(Panel):
         self.motto = [label(word, 15.5, "#8fa6b8", 400, 3.2, self)
                       for word in ("TRACE", "INVESTIGATE", "VERIFY")]
 
+    def set_item_tooltip(self, name: str, tooltip: str) -> None:
+        if name in self.items:
+            self.items[name].setToolTip(tooltip)
+
     def _clicked(self, text: str) -> None:
         for name, item in self.items.items():
             item.setChecked(name == "Overview")
@@ -424,8 +483,20 @@ class StatCard(Panel):
         super().__init__(parent, radius=7, tint=COLOR[stat.accent])
         self.stat = stat
         self.setAccessibleName(f"{stat.title}: {stat.value} (synthetic)")
+        self._unavailable: str | None = None
+
+    def set_unavailable(self, caption: str, tooltip: str) -> None:
+        """Stage B1: no authoritative source yet → "—" and a caption, never a
+        sample number and never a zero."""
+        self._unavailable = caption
+        self.setToolTip(tooltip)
+        self.setAccessibleName(f"{self.stat.title}: {caption}")
+        self.update()
 
     def paint_content(self, p: QPainter) -> None:
+        if self._unavailable is not None:
+            self._paint_unavailable(p)
+            return
         st, col = self.stat, COLOR[self.stat.accent]
         h = self.height()
         # icon tile
@@ -476,6 +547,25 @@ class StatCard(Panel):
         p.fillRect(QRectF(x0 - 30, base - 30, right - x0 + 30, 30), glow)
 
 
+    def _paint_unavailable(self, p: QPainter) -> None:
+        st, col = self.stat, COLOR[self.stat.accent]
+        tile = QRectF(20, 23, 36, 36)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(tk.qc("#5a2017") if st.accent == "red" else tk.qc(col, 45))
+        p.drawEllipse(tile)
+        paint_icon(p, st.icon, "#ff6b5a" if st.accent == "red" else col, tile.adjusted(7, 7, -7, -7), 2.0)
+        p.setPen(QColor(tk.TEXT_SOFT))
+        p.setFont(font(14.5, 400))
+        p.drawText(QRectF(75, 14, 200, 22), Qt.AlignmentFlag.AlignVCenter, st.title)
+        p.setPen(QColor(tk.TEXT_FAINT))
+        p.setFont(font(28, 600))
+        p.drawText(QRectF(75, 35, 60, 40), Qt.AlignmentFlag.AlignVCenter, "—")
+        p.setPen(QColor(tk.TEXT_DIM))
+        p.setFont(font(12.5, 500))
+        p.drawText(QRectF(118, 44, self.width() - 134, 24), Qt.AlignmentFlag.AlignVCenter,
+                   self._unavailable or "")
+
+
 # --- system health -----------------------------------------------------------------
 
 
@@ -487,6 +577,18 @@ class HealthPanel(Panel):
         self.close_btn = icon_button("close", self, 14, "#4d6476", "Dismiss (prototype)")
         self.setAccessibleName(f"System health {synthetic.HEALTH_PERCENT}% (synthetic, not measured)")
         self.setToolTip("Synthetic value for the visual prototype — not a measured health score.")
+        # Stage B1: per-item status colours (None = synthetic Stage A rendering)
+        self._live: list[str] | None = None
+
+    def set_live(self, item_colours: list[str], item_tips: list[str], tooltip: str) -> None:
+        """Only what is actually known: the agent connection and this UI. No
+        score is computed; the ring shows "—" instead of a fabricated 100%."""
+        self._live = list(item_colours)
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip + " " + "; ".join(item_tips))
+        for lab, tip in zip(self.items, item_tips, strict=False):
+            lab.setToolTip(tip)
+        self.update()
 
     def resizeEvent(self, _event) -> None:  # noqa: N802
         self.title.setGeometry(152, 14, 160, 20)
@@ -495,6 +597,9 @@ class HealthPanel(Panel):
             lab.setGeometry(171, 40 + i * 23, 120, 20)
 
     def paint_content(self, p: QPainter) -> None:
+        if self._live is not None:
+            self._paint_live(p)
+            return
         c = QPointF(72, 73)
         radius = 42
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -522,6 +627,30 @@ class HealthPanel(Panel):
                 p.drawEllipse(QPointF(x, y), 4.2, 4.2)
 
 
+    def _paint_live(self, p: QPainter) -> None:
+        c = QPointF(72, 73)
+        radius = 42
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#0b2a33"), 11))
+        p.drawEllipse(c, radius, radius)
+        p.setPen(QColor(tk.TEXT_FAINT))
+        p.setFont(font(22, 500))
+        p.drawText(QRectF(c.x() - 40, c.y() - 16, 80, 32), Qt.AlignmentFlag.AlignCenter, "—")
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, colour in enumerate(self._live or []):
+            y = 50 + i * 23
+            p.setBrush(QColor(tk.CYAN_BRIGHT))
+            p.drawEllipse(QPointF(156, y), 4.2, 4.2)
+            if colour:
+                p.setBrush(QColor(colour))
+                p.drawEllipse(QPointF(281, y), 4.2, 4.2)
+            else:                     # unknown: hollow ring, not a green dot
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(tk.TEXT_FAINT), 1.4))
+                p.drawEllipse(QPointF(281, y), 3.8, 3.8)
+                p.setPen(Qt.PenStyle.NoPen)
+
+
 # --- recent events (model / view) -------------------------------------------------
 
 COLUMNS = ("TIME", "EVENT ID", "TYPE", "SOURCE", "DESCRIPTION")
@@ -531,6 +660,7 @@ COLUMN_WIDTHS = (127, 146, 144, 137)     # description stretches
 class EventModel(QAbstractTableModel):
     ColorRole = Qt.ItemDataRole.UserRole + 1
     IconRole = Qt.ItemDataRole.UserRole + 2
+    RowRole = Qt.ItemDataRole.UserRole + 3
 
     def __init__(self, events=synthetic.EVENTS, parent=None) -> None:
         super().__init__(parent)
@@ -553,8 +683,19 @@ class EventModel(QAbstractTableModel):
         if role == self.IconRole:
             return ev.icon
         if role == Qt.ItemDataRole.ToolTipRole:
+            tips = getattr(ev, "tooltips", None)
+            if tips:
+                return plain_tip(tips[index.column()])      # agent strings: literal
             return (ev.time, ev.event_id, ev.type, ev.source, ev.description)[index.column()]
+        if role == self.RowRole:
+            return ev
         return None
+
+    def set_rows(self, rows) -> None:
+        """Replace all rows (Stage B1 live data). Selection is reset by the view."""
+        self.beginResetModel()
+        self.events = list(rows)
+        self.endResetModel()
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
@@ -690,6 +831,9 @@ class Toggle(QPushButton):
 
 
 class RecentEventsPanel(Panel):
+    row_selected = Signal(object)       # EventRow | None (Stage B1)
+    more_requested = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, radius=8)
         self.title = panel_title("RECENT EVENTS", self)
@@ -731,6 +875,91 @@ class RecentEventsPanel(Panel):
             "QScrollBar::handle:vertical { background: #1d3a4c; border-radius: 3px; min-height: 30px; }"
             "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }")
         self.view.selectRow(0)
+        # Stage B1 truthful-state widgets; hidden (and unused) in synthetic mode.
+        self.status_label = label("", 12, tk.TEXT_DIM, 500, 0, self)
+        self.status_label.hide()
+        self.empty_label = label("", 13, tk.TEXT_DIM, 400, 0, self.view.viewport())
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.hide()
+        self._live = False
+
+    def set_live_mode(self, *, tab_tip: str, toggle_tip: str, pause_tip: str) -> None:
+        """Bind the approved table to real rows: no synthetic row remains, no
+        row is auto-selected, only controls with real behaviour stay enabled."""
+        self._live = True
+        self.model.set_rows([])
+        plain(self.status_label)
+        plain(self.empty_label)
+        self.status_label.show()
+        for i, button in enumerate(self.tabs.buttons):
+            if i:
+                button.setEnabled(False)
+                button.setToolTip(tab_tip)
+        self.toggle.setChecked(False)
+        self.toggle.setToolTip(toggle_tip)
+        self.toggle.setAccessibleName(toggle_tip)
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.setToolTip(pause_tip)
+        self.view.selectionModel().selectionChanged.connect(self._selection_changed)
+        self.view.verticalScrollBar().valueChanged.connect(self._scrolled)
+
+    def selected_event_id(self) -> str:
+        rows = self.view.selectionModel().selectedRows()
+        row = self.model.data(rows[0], EventModel.RowRole) if rows else None
+        return str(getattr(row, "event_id", "") or "")
+
+    def set_rows(self, rows) -> None:
+        """Replace rows, keeping the selection on the SAME event (B1-R4).
+
+        The selection is identified by event ID, not row position. Signals are
+        held only while the model is swapped and the same event re-selected, so
+        no new detail request is sent for an unchanged selection. If the event
+        is gone the selection is simply empty; `LiveBinding._rows_updated` is
+        the explicit reconciliation that then invalidates the detail and resets
+        the Inspector."""
+        keep = self.selected_event_id()
+        selection = self.view.selectionModel()
+        selection.blockSignals(True)
+        try:
+            self.model.set_rows(rows)
+            if keep:
+                for index, row in enumerate(self.model.events):
+                    if getattr(row, "event_id", "") == keep:
+                        self.view.selectRow(index)
+                        break
+        finally:
+            selection.blockSignals(False)
+        self._place_empty()
+
+    def set_status(self, text: str, tone: str, empty: str) -> None:
+        colour = TONE_COLOR.get(tone, tk.TEXT_DIM)
+        self.status_label.setStyleSheet(f"color: {colour}; background: transparent;")
+        metrics = QFontMetrics(self.status_label.font())
+        self.status_label.setText(metrics.elidedText(text, Qt.TextElideMode.ElideRight,
+                                                     max(40, self.status_label.width())))
+        self.status_label.setToolTip(plain_tip(text))
+        self.status_label.setAccessibleName(text)
+        self.empty_label.setText(empty)
+        self.empty_label.setStyleSheet(
+            f"color: {TONE_COLOR['critical'] if tone == 'critical' else tk.TEXT_DIM}; background: transparent;")
+        self._place_empty()
+
+    def _place_empty(self) -> None:
+        empty = self._live and self.model.rowCount() == 0
+        self.empty_label.setVisible(empty)
+        if empty:
+            vp = self.view.viewport()
+            self.empty_label.setGeometry(16, 8, max(60, vp.width() - 32), max(40, vp.height() - 16))
+
+    def _selection_changed(self, *_args) -> None:
+        rows = self.view.selectionModel().selectedRows()
+        self.row_selected.emit(self.model.data(rows[0], EventModel.RowRole) if rows else None)
+
+    def _scrolled(self, value: int) -> None:
+        bar = self.view.verticalScrollBar()
+        if bar.maximum() > 0 and value >= bar.maximum():
+            self.more_requested.emit()
 
     def resizeEvent(self, _event) -> None:  # noqa: N802
         w = self.width()
@@ -743,6 +972,8 @@ class RecentEventsPanel(Panel):
         self.toggle.setGeometry(w - 100, 12, 38, 22)
         self.pause_btn.setGeometry(w - 46, 12, 22, 22)
         self.view.setGeometry(12, 49, w - 23, self.height() - 55)
+        self.status_label.setGeometry(165, 12, max(60, tabs_x - 175), 22)
+        self._place_empty()
 
     def paint_content(self, p: QPainter) -> None:
         p.setPen(QPen(QColor("#0d2333"), 1))
@@ -761,6 +992,7 @@ class TimelinePanel(Panel):
         self.expand_btn = icon_button("expand", self, 15, "#8ea3b4", "Expand (prototype)")
         self.close_btn = icon_button("close", self, 15, "#8ea3b4", "Close (prototype)")
         self.setAccessibleName("Event timeline (synthetic activity)")
+        self._unavailable: str | None = None
         rnd = random.Random(42)
         self._marks = []
         for track in synthetic.TIMELINE_TRACKS:
@@ -783,7 +1015,22 @@ class TimelinePanel(Panel):
     def track_rect(self) -> QRectF:
         return QRectF(157, 52, self.width() - 157 - 26, 128)
 
+    def set_unavailable(self, text: str, button_tip: str) -> None:
+        """Stage B1: no synthetic activity tracks once real data is shown."""
+        self._unavailable = text
+        self.setAccessibleName(text)
+        for button in (self.expand_btn, self.close_btn):
+            button.setEnabled(False)
+            button.setToolTip(button_tip)
+        self.update()
+
     def paint_content(self, p: QPainter) -> None:
+        if self._unavailable is not None:
+            p.setPen(QColor(tk.TEXT_DIM))
+            p.setFont(font(13.5))
+            p.drawText(QRectF(24, 46, self.width() - 48, self.height() - 60),
+                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._unavailable)
+            return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         tr = self.track_rect()
         hours = synthetic.TIMELINE_HOURS
@@ -840,10 +1087,18 @@ class TimelinePanel(Panel):
 # --- event inspector ---------------------------------------------------------------
 
 
+LINK_ACTIONS = ("explorer", "incident")
+
+
 class InspectorPanel(Panel):
+    explorer_requested = Signal(str)      # event_id (Stage B1)
+    incident_requested = Signal(str)      # incident_id (Stage B1)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, radius=8)
         data = synthetic.INSPECTOR
+        self._live_icon: tuple[str, str] | None = None   # (colour, glyph) in live mode
+        self._copy_value = ""
         self.title = panel_title("EVENT INSPECTOR", self)
         self.pin_btn = icon_button("pin", self, 16, "#8ea3b4", "Pin (prototype)")
         self.close_btn = icon_button("close", self, 15, "#8ea3b4", "Close (prototype)")
@@ -897,12 +1152,119 @@ class InspectorPanel(Panel):
             lab.setGeometry(27, int(y), 150, 22)
             val.setGeometry(177, int(y), 140, 22)
 
+    # --- Stage B1: real event detail ------------------------------------------------
+
+    def set_live_mode(self, *, details_label: str, related_title: str, disabled_tip: str) -> None:
+        """Real-data mode: no synthetic claim (badge, "Suspicious") remains."""
+        self.badge.hide()
+        self.details_label.setText(details_label)
+        self.related_title.setText(related_title)
+        for button in (self.pin_btn, self.close_btn):
+            button.setEnabled(False)
+            button.setToolTip(disabled_tip)
+        plain(self.event_title)
+        plain(self.details)
+        for lab, val, copy in self.rows:
+            plain(lab)
+            plain(val)
+            if copy is not None:
+                copy.clicked.connect(self._copy)
+        for lab, val in self.related:
+            plain(lab)
+            val.linkActivated.connect(self._link)
+
+    def show_content(self, content: dict) -> None:
+        """Render a content dict built by `live.inspector_content` — every
+        value there comes from the agent payload or is an explicit state text."""
+        self._live_icon = content.get("icon")
+        self.event_title.setGeometry(70, 68, self.width() - 90, 24)   # badge is hidden in live mode
+        self.event_title.setText(content.get("title", ""))
+        self.event_title.setToolTip(plain_tip(content.get("title", "")))
+        fields = content.get("fields") or []
+        for i, (lab, val, copy) in enumerate(self.rows):
+            if i < len(fields):
+                name, value, colour = fields[i]
+                lab.setText(name)
+                # Full-width value (no copy button except on row 0); timestamps a
+                # little smaller so date, time, milliseconds AND offset all fit.
+                val.setGeometry(139, val.y(), self.width() - (175 if copy is not None else 157), 22)
+                val.setFont(font(12.5 if name in content.get("compact_fields", ()) else 14))
+                metrics = QFontMetrics(val.font())
+                val.setText(metrics.elidedText(value, Qt.TextElideMode.ElideMiddle, max(40, val.width())))
+                val.setToolTip(plain_tip(value))
+                val.setStyleSheet(f"color: {colour}; background: transparent;")
+                lab.show()
+                val.show()
+            else:
+                lab.hide()
+                val.hide()
+            if copy is not None:
+                copy.setVisible(bool(content.get("copy_value")))
+        self._copy_value = content.get("copy_value", "")
+        self.details.setText(content.get("details", ""))
+        self.details.setToolTip(plain_tip(content.get("details", "")))
+        tone = content.get("details_tone", "neutral")
+        self.details.setStyleSheet(
+            f"color: {TONE_COLOR.get(tone, '#c3d3e0') if tone != 'neutral' else '#c3d3e0'};"
+            " background: #04121e; border: 1px solid #12293a; border-radius: 4px; padding: 2px 8px;")
+        related = content.get("related") or []
+        # Link targets stay in Python; the markup only ever names a fixed action.
+        self._link_targets = {k: str(v) for k, v in (content.get("link_targets") or {}).items()
+                              if k in LINK_ACTIONS and v}
+        self.related_title.setVisible(bool(related))
+        for i, (lab, val) in enumerate(self.related):
+            if i < len(related):
+                name, text, href, tip = related[i]
+                lab.setText(name)
+                if href in LINK_ACTIONS and self._link_targets.get(href):
+                    # Fixed internal action only; visible text escaped.
+                    val.setTextFormat(Qt.TextFormat.RichText)
+                    val.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse
+                                                | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+                    val.setText(f'<a href="{_escape(href)}" style="color:#4cc3ea;text-decoration:none">'
+                                f'{_escape(text)}</a>')
+                    val.setCursor(Qt.CursorShape.PointingHandCursor)
+                    val.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                else:
+                    val.setTextFormat(Qt.TextFormat.PlainText)
+                    val.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+                    val.setText(text)
+                    val.unsetCursor()
+                    val.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                val.setToolTip(plain_tip(tip))
+                lab.show()
+                val.show()
+            else:
+                lab.hide()
+                val.hide()
+        self.update()
+
+    def _link(self, href: str) -> None:
+        """Only the two fixed internal actions exist; the target comes from the
+        content dict, never from the link markup."""
+        target = getattr(self, "_link_targets", {}).get(href, "")
+        if href == "explorer" and target:
+            self.explorer_requested.emit(target)
+        elif href == "incident" and target:
+            self.incident_requested.emit(target)
+
+    def _copy(self) -> None:
+        if self._copy_value:
+            QApplication.clipboard().setText(self._copy_value)
+
     def paint_content(self, p: QPainter) -> None:
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(QColor("#0f2636"), 1))
         p.drawLine(QPointF(1, 46), QPointF(self.width() - 1, 46))
         p.drawLine(QPointF(23, 378), QPointF(self.width() - 23, 378))
         c = QPointF(40, 80)
+        if self._live_icon is not None:
+            colour, glyph = self._live_icon
+            p.setBrush(QColor(colour).darker(520))
+            p.setPen(QPen(QColor(colour), 2.2))
+            p.drawEllipse(c, 17, 17)
+            paint_icon(p, glyph, colour, QRectF(c.x() - 10, c.y() - 10, 20, 20), 2.0)
+            return
         p.setBrush(QColor("#1d1405"))
         p.setPen(QPen(QColor(tk.ORANGE), 2.2))
         p.drawEllipse(c, 17, 17)
@@ -918,11 +1280,29 @@ class TopTypesPanel(Panel):
         self.title = panel_title("TOP EVENT TYPES", self)
         self.setAccessibleName("Top event types (synthetic): " + ", ".join(
             f"{name} {pct}%" for name, pct, _c in synthetic.TOP_TYPES))
+        self._unavailable: str | None = None
+
+    def set_unavailable(self, text: str, tooltip: str) -> None:
+        self._unavailable = text
+        self.setToolTip(tooltip)
+        self.setAccessibleName(f"Top event types: {text}")
+        self.update()
 
     def resizeEvent(self, _event) -> None:  # noqa: N802
         self.title.setGeometry(23, 12, 220, 22)
 
     def paint_content(self, p: QPainter) -> None:
+        if self._unavailable is not None:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            c = QPointF(87, 106)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor("#0b2a33"), 22))
+            p.drawEllipse(c, 45, 45)
+            p.setPen(QColor(tk.TEXT_DIM))
+            p.setFont(font(13))
+            p.drawText(QRectF(170, 46, self.width() - 186, 120),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap, self._unavailable)
+            return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         c = QPointF(87, 106)
         outer, ring = 56.0, 22.0
