@@ -117,7 +117,10 @@ def test_a_healthy_database_reports_its_ledger_size(tmp_path):
     store.close()
     findings, state = check_database(tmp_path / "shield.db")
     assert findings == []
-    assert state["ledger_rows"] >= 1
+    # Task 081 (U3): the full-table COUNT(*) is gone (it pinned the WAL). The Guardian
+    # now records the ledger's highest id (bounded) and states its coverage honestly.
+    assert state["ledger_max_id"] >= 1
+    assert state["ledger_verification"].startswith("partial")
 
 
 def test_a_corrupt_database_is_critical(tmp_path):
@@ -130,7 +133,8 @@ def test_a_corrupt_database_is_critical(tmp_path):
 def test_a_shrinking_ledger_means_someone_deleted_evidence():
     """`maintain()` cố ý không bao giờ prune forensic_ledger. Nó chỉ được
     phép dài ra — ngắn đi là có người xoá bằng chứng."""
-    findings = check_ledger_growth({"ledger_rows": 40}, {"ledger_rows": 900})
+    # Task 081 (U3): same invariant on the bounded metric (highest ledger id).
+    findings = check_ledger_growth({"ledger_max_id": 40}, {"ledger_max_id": 900})
     assert _ids(findings) == ["GUARDIAN_LEDGER_TRUNCATED"]
     assert findings[0]["severity"] == "critical"
 

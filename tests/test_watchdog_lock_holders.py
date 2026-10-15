@@ -15,6 +15,7 @@ hơn 90 giây, mà `Type=simple` đếm watchdog từ lúc tiến trình bắt �
 from __future__ import annotations
 
 import os
+import inspect
 import re
 import threading
 import time
@@ -104,7 +105,11 @@ def test_the_maintenance_loop_uses_the_separate_connection_and_a_daily_cadence()
     source = AGENT.read_text(encoding="utf-8")
     start = source.index("async def maintenance_loop(")
     body = source[start:source.index("\ndef ", start)]
-    assert "separate_connection=True" in body
+    # Task 081: the daily verdict uses `integrity_status`, which ALWAYS runs on the
+    # separate read connection (asserted below) and never reports busy as corrupt.
+    assert "store.integrity_status" in body
+    status_src = inspect.getsource(Store.integrity_status)
+    assert "self._side_connection()" in status_src and "self.conn.execute" not in status_src
     assert "database_last_integrity_check" in body
     assert "INTEGRITY_CHECK_INTERVAL_S" in body
     assert re.search(r"^INTEGRITY_CHECK_INTERVAL_S = 86400$", source, re.MULTILINE)

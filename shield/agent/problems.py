@@ -200,7 +200,10 @@ def detect_problems(
                     f"{recovery.get('rows_recovered', 0)} rows were recovered and "
                     f"{recovery.get('rows_lost', 0)} were lost. "
                     f"The damaged file was kept as evidence at "
-                    f"{recovery.get('quarantined_path', 'the quarantine path')}."),
+                    f"{recovery.get('quarantined_path', 'the quarantine path')}. "
+                    # Task 081 (U8): the precise SQLite reason is part of the message,
+                    # so a lock misread as corruption would be visible at once.
+                    f"SQLite reason: {recovery.get('reason') or 'unknown'}."),
             remedy=("Check the disk with `smartctl -a` — corruption is usually failing "
                     "hardware, but it can also be the trace of an attack. Some history "
                     "is missing from before this point."),

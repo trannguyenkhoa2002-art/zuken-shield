@@ -36,7 +36,9 @@ import sqlite3
 import time
 from pathlib import Path
 
-from shield.agent.store import DatabaseIntegrityError, Store, default_db_path
+from shield.agent.store import (DatabaseIntegrityError, DatabaseUnavailableError, Store, _write_private_file,
+                                default_db_path)
+from shield.common import sqlite_errors
 from shield.common.models import Alert, now
 from shield.security.tamper import signed_snapshot, verify_snapshot
 
@@ -48,6 +50,7 @@ STATE_FILENAME = "guardian-state.json"
 # Cửa sổ coi một lần tắt là "do người dùng chủ động". Người dùng bấm Tắt trong
 # app rồi Guardian chạy ở giây thứ 59 — vẫn phải hiểu là hợp lệ.
 AUTHORIZED_SHUTDOWN_WINDOW_S = 900.0
+AUTHORIZED_SHUTDOWN_SCAN_ROWS = 20_000
 
 
 def state_path() -> Path:
@@ -69,11 +72,14 @@ def read_state(path: Path) -> dict:
 def write_state(path: Path, state: dict) -> None:
     """Ghi nguyên tử: Guardian có thể bị giết giữa chừng, và một file state
     cụt sẽ khiến lần chạy sau tưởng ledger vừa bị cắt ngắn."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
-    os.chmod(temp, 0o600)
-    os.replace(temp, path)
+    # Task 081 (U9): random O_EXCL|O_NOFOLLOW temp + rename - the state directory is
+    # group-writable, and a fixed `.tmp` name let a planted symlink redirect this
+    # root-owned write (same class as S-20).
+    # Task 081-R1 (P2-02): the state directory is the trusted root. It must already
+    # exist (systemd `StateDirectory=`); it is NOT created through unvalidated
+    # ancestors, and a symlinked/untrusted component is refused. A directory-fsync
+    # failure raises `PublicationIndeterminateError` instead of reporting success.
+    _write_private_file(path, json.dumps(state, sort_keys=True).encode("utf-8"), root=path.parent)
 
 
 def systemctl(*args: str, timeout: float = 10.0) -> tuple[int, str]:
@@ -325,69 +331,92 @@ def check_installation_integrity(root: Path, previous: dict, key: bytes,
     }], snapshot
 
 
-def check_database(path: Path) -> tuple[list[dict], dict]:
-    """Database còn đó, mở được, và ledger không bị cắt ngắn.
+# Task 081 (U3): the Guardian never scans the live database.
+#
+# Live host 2026-10-04/05: this function ran `PRAGMA quick_check` (whole file) and
+# `SELECT COUNT(*) FROM forensic_ledger` (whole table) every 60 s. Each run held one
+# read snapshot until systemd killed it at 90 s - 320 of 606 runs - and the next run
+# started at once. With a reader almost always present, WAL checkpoints could never
+# reset the WAL, which grew to about 490 GB. Here: only short, bounded, index-backed
+# reads with a 1 s busy timeout, plus file metadata; the connection is always closed.
+GUARDIAN_BUSY_TIMEOUT_S = 1.0
+# Ledger verification honesty: removing the full scan must not be presented as a
+# verification. Until the approved checkpoint/HMAC verification (policy P-07,
+# Task 083) exists, the Guardian only checks that the ledger's highest record id
+# never DECREASES (detects tail truncation/replacement, O(log n)); deletions in the
+# middle of the ledger are NOT detected, and the state says so.
+LEDGER_VERIFICATION = "partial:max_id_monotonic"
+LEDGER_VERIFICATION_DETAIL = ("tail truncation only; full hash-chain/HMAC verification UNVERIFIED "
+                              "until Task 083 (P-07)")
 
-    Ledger chỉ được phép DÀI RA. Ngắn đi nghĩa là có người xoá bằng chứng —
-    `maintain()` cố ý không bao giờ prune bảng này.
+
+def _database_finding(rule_id: str, severity: str, title: str, detail: str, path: Path, **extra) -> dict:
+    return {"rule_id": rule_id, "severity": severity, "title": title, "detail": detail,
+            "evidence": {"path": str(path), **extra}}
+
+
+def check_database(path: Path) -> tuple[list[dict], dict]:
+    """Database still there, openable, not busy for long, ledger tail not truncated.
+
+    BUSY / locked / I/O problems are reported as such (warning), never as
+    corruption; only SQLITE_CORRUPT / SQLITE_NOTADB are corruption.
     """
     if not path.exists():
-        return [{
-            "rule_id": "GUARDIAN_DATABASE_MISSING", "severity": "critical",
-            "title": "Shield database is gone",
-            "detail": f"Expected database at {path}",
-            "evidence": {"path": str(path)},
-        }], {}
-    # CHỈ ĐỌC. Mở qua Store sẽ chạy migration và ghi bản sao lưu — watchdog
-    # không được sửa cái nó đang canh, và cũng không được chết chỉ vì thư mục
-    # sao lưu không ghi được.
+        return [_database_finding("GUARDIAN_DATABASE_MISSING", "critical", "Shield database is gone",
+                                  f"Expected database at {path}", path)], {}
+    state: dict = {"ledger_verification": LEDGER_VERIFICATION,
+                   "ledger_verification_detail": LEDGER_VERIFICATION_DETAIL}
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    except sqlite3.Error as exc:
-        return [{
-            "rule_id": "GUARDIAN_DATABASE_CORRUPT", "severity": "critical",
-            "title": "Shield database is corrupt",
-            "detail": str(exc), "evidence": {"path": str(path)},
-        }], {}
+        wal = os.stat(str(path) + "-wal").st_size
+    except FileNotFoundError:
+        wal = 0
+    except OSError:
+        wal = None
+    state["wal_bytes"] = wal
+    conn = None
     try:
-        verdict = conn.execute("PRAGMA quick_check").fetchone()
-        if not verdict or verdict[0] != "ok":
-            return [{
-                "rule_id": "GUARDIAN_DATABASE_CORRUPT", "severity": "critical",
-                "title": "Shield database is corrupt",
-                "detail": str(verdict[0] if verdict else "quick_check failed"),
-                "evidence": {"path": str(path)},
-            }], {}
-    except sqlite3.DatabaseError as exc:
-        return [{
-            "rule_id": "GUARDIAN_DATABASE_CORRUPT", "severity": "critical",
-            "title": "Shield database is corrupt",
-            "detail": str(exc), "evidence": {"path": str(path)},
-        }], {}
-    try:
-        rows = conn.execute("SELECT COUNT(*) FROM forensic_ledger").fetchone()
-        ledger_rows = int(rows[0]) if rows else 0
-    except Exception as exc:  # noqa: BLE001 - bảng có thể chưa tồn tại ở bản rất cũ
-        return [{
-            "rule_id": "GUARDIAN_LEDGER_UNREADABLE", "severity": "critical",
-            "title": "Forensic ledger could not be read",
-            "detail": str(exc), "evidence": {"path": str(path)},
-        }], {}
+        # CHỈ ĐỌC, không qua Store: watchdog không được sửa cái nó đang canh.
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=GUARDIAN_BUSY_TIMEOUT_S)
+        conn.execute(f"PRAGMA busy_timeout={int(GUARDIAN_BUSY_TIMEOUT_S * 1000)}")
+        conn.execute("PRAGMA schema_version").fetchone()          # header + schema only
+        # Bounded: the rowid B-tree answers MAX(id) from its right-most leaf.
+        row = conn.execute("SELECT MAX(id) FROM forensic_ledger").fetchone()
+        state["ledger_max_id"] = int(row[0]) if row and row[0] is not None else 0
+    except (sqlite3.DatabaseError, UnicodeDecodeError, ValueError) as exc:
+        kind = sqlite_errors.classify(exc)
+        reason = sqlite_errors.describe(exc)
+        state["database_status"] = kind
+        if kind == sqlite_errors.CORRUPT:
+            return [_database_finding("GUARDIAN_DATABASE_CORRUPT", "critical", "Shield database is corrupt",
+                                      reason, path, sqlite_reason=reason)], state
+        if kind == sqlite_errors.BUSY:
+            return [_database_finding("GUARDIAN_DATABASE_BUSY", "warning",
+                                      "Shield database is busy (not corrupt)", reason, path,
+                                      sqlite_reason=reason, verified=False)], state
+        if "no such table" in str(exc).lower():
+            return [_database_finding("GUARDIAN_LEDGER_UNREADABLE", "critical",
+                                      "Forensic ledger could not be read", reason, path)], state
+        return [_database_finding("GUARDIAN_DATABASE_UNAVAILABLE", "warning",
+                                  "Shield database could not be read (not verified as corrupt)", reason, path,
+                                  sqlite_reason=reason, verified=False)], state
     finally:
-        conn.close()
-    return [], {"ledger_rows": ledger_rows}
+        if conn is not None:
+            conn.close()
+    state["database_status"] = "readable"
+    return [], state
 
 
 def check_ledger_growth(current: dict, previous: dict) -> list[dict]:
-    before = previous.get("ledger_rows")
-    nowe = current.get("ledger_rows")
+    """The ledger's highest id may only grow (bounded tail check; see LEDGER_VERIFICATION)."""
+    before = previous.get("ledger_max_id")
+    nowe = current.get("ledger_max_id")
     if before is None or nowe is None or nowe >= before:
         return []
     return [{
         "rule_id": "GUARDIAN_LEDGER_TRUNCATED", "severity": "critical",
         "title": "Forensic ledger lost records",
-        "detail": f"Ledger went from {before} to {nowe} records — it must only ever grow",
-        "evidence": {"rows_before": before, "rows_now": nowe},
+        "detail": f"Ledger highest record id went from {before} to {nowe} — it must only ever grow",
+        "evidence": {"max_id_before": before, "max_id_now": nowe, "method": LEDGER_VERIFICATION},
     }]
 
 
@@ -403,13 +432,21 @@ def authorized_shutdown(path: Path) -> dict | None:
     # lưu, sửa quyền file — một watchdog không được phép thay đổi chính cái nó
     # đang canh, và cũng không được chết vì thư mục sao lưu không ghi được.
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=GUARDIAN_BUSY_TIMEOUT_S)
     except sqlite3.Error:
         return None
     try:
+        # Task 081 (U3): bounded. `audit_log` has no index on action_id, so the old
+        # query scanned the whole (ever-growing) table every minute - another long
+        # live reader. Only the newest rows can fall inside the 15-minute window;
+        # the rowid range is answered from the primary-key B-tree. If more than
+        # AUTHORIZED_SHUTDOWN_SCAN_ROWS audit rows were written after the shutdown
+        # record, it is not found and the Guardian ALARMS (fails safe).
         row = conn.execute(
-            "SELECT ts, params FROM audit_log WHERE action_id='shutdown_agent' "
-            "ORDER BY ts DESC LIMIT 1"
+            "SELECT ts, params FROM audit_log WHERE id > "
+            "(SELECT COALESCE(MAX(id), 0) FROM audit_log) - ? "
+            "AND action_id='shutdown_agent' ORDER BY id DESC LIMIT 1",
+            (AUTHORIZED_SHUTDOWN_SCAN_ROWS,),
         ).fetchone()
     except Exception:  # noqa: BLE001
         return None
@@ -477,6 +514,11 @@ def run_once(db_path: Path | None = None, state_file: Path | None = None,
         "database", check_database, db_path, default=([], {}),
     )
     findings += database_findings
+    if "ledger_max_id" not in database_state and "ledger_max_id" in previous:
+        # Busy/unreadable this run: keep the last measured baseline, so a
+        # truncation that happens meanwhile is still detected on the next run.
+        database_state = {**database_state, "ledger_max_id": previous["ledger_max_id"],
+                          "ledger_max_id_carried": True}
     findings += guarded(
         "ledger_growth", check_ledger_growth, database_state, previous, default=[]) or []
 
@@ -490,7 +532,9 @@ def run_once(db_path: Path | None = None, state_file: Path | None = None,
         "package_version": installed_package_version(),
         **database_state,
     }
-    write_state(state_file, state)
+    # Task 081-R1: a refused or indeterminate state write becomes a recorded finding
+    # (GUARDIAN_CHECK_FAILED, verified=False) instead of aborting the run unrecorded.
+    guarded("state_write", write_state, state_file, state)
     try:
         record_findings(db_path, findings)
     except Exception:  # noqa: BLE001
@@ -515,8 +559,8 @@ def record_findings(db_path: Path, findings: list[dict]) -> None:
         # allow_migration=False: guardian KHÔNG được migrate database nó đang
         # canh. Việc đó là của agent; làm song song thì hai tiến trình cùng sao
         # lưu và cùng đổi schema một file.
-        store = Store(db_path, allow_migration=False)
-    except (DatabaseIntegrityError, sqlite3.DatabaseError):
+        store = Store(db_path, allow_migration=False)       # Task 081: no scan at open
+    except (DatabaseIntegrityError, DatabaseUnavailableError, sqlite3.DatabaseError):
         return
     if getattr(store, "schema_outdated", False):
         # Schema cũ hơn mã: agent sẽ migrate khi nó khởi động. Phát hiện đã ra

@@ -153,7 +153,7 @@ def test_recovery_rescues_the_rows_that_are_still_readable(tmp_path):
     blob[24:40] = b"\xff" * 16
     path.write_bytes(bytes(blob))
 
-    store = Store(path, recover_corrupt=True)
+    store = Store(path, recover_corrupt=True, defer_integrity=False)  # Task 081 (U2): explicit deep check
     try:
         assert store.recovery is not None
         # ">= 0" là điều kiện luôn đúng — chính nó đã che lỗi phục hồi trả về
@@ -222,7 +222,7 @@ def test_recovery_actually_keeps_rows(tmp_path):
     # trang dữ liệu còn nguyên.
     _corrupt_region(path, patches=6, start=0.75, stop=1.0)
 
-    recovered = Store(path, recover_corrupt=True)
+    recovered = Store(path, recover_corrupt=True, defer_integrity=False)  # Task 081 (U2): explicit deep check
     assert recovered.recovery, "không nhận ra database hỏng"
     after = sqlite3.connect(path).execute("SELECT count(*) FROM events").fetchone()[0]
     # Không đòi 100% — trang hỏng thì mất thật. Đòi phần lớn phải còn.
@@ -339,7 +339,7 @@ def test_a_database_with_undecodable_bytes_is_still_recoverable(tmp_path):
         raw[offset] = 0xA4
     path.write_bytes(bytes(raw))
 
-    recovered = Store(path, recover_corrupt=True, allow_migration=True)
+    recovered = Store(path, recover_corrupt=True, allow_migration=True, defer_integrity=False)  # Task 081 (U2)
     try:
         assert recovered.recovery is not None
         # Điều quan trọng không phải cứu được bao nhiêu, mà là KHÔNG NÉM ra

@@ -65,7 +65,11 @@ from shield.ai.audit import InvestigationAudit
 from shield.response.jobs import ResponseJobStore, TransitionError
 from shield.agent.log_export import ExportConfig, LogExporter
 from shield.agent.problems import ProblemReporter, detect_problems, problem_to_alert, resolved_message
-from shield.agent.store import GraphIngestError, Store, StoreLockTimeout
+from shield.agent.store import (DatabaseUnavailableError, GraphIngestError, PublicationIndeterminateError,
+                                Store, StoreLockTimeout, default_db_path)
+from shield.agent import storage_health
+from shield.agent.storage_health import PersistenceGovernor, StorageMonitor
+from shield.common import sqlite_errors
 from shield.evidence.query_service import (
     InvestigationQueryService,
     ShutdownReport,
@@ -336,14 +340,70 @@ async def broadcast_monitoring_state(ipc: IpcServer, monitoring: MonitoringSwitc
     await ipc.broadcast("monitoring_state", monitoring.state().to_dict())
 
 
-async def run_alert_consumer(alert_bus: Bus, store: Store, ipc: IpcServer,
-                             exporter_box: dict | None = None) -> None:
-    """Alert bus -> ghi SQLite (dedupe) -> broadcast xuống UI qua IPC -> notifier.
+# Storage self-protection alerts cannot be silenced by a (wildcard) suppression:
+# a muted WAL/disk alarm is how the 2026-10-05 incident went unnoticed.
+UNSUPPRESSIBLE_RULE_PREFIXES = ("SHIELD_STORAGE_", "SHIELD_EVENT_PERSISTENCE_", "SHIELD_FORENSIC_")
+# Exit status when the database is busy/unavailable at start (EX_TEMPFAIL): systemd
+# restarts within its StartLimit; nothing is renamed or quarantined.
+EXIT_DATABASE_UNAVAILABLE = 75
 
-    Notifier chạy fire-and-forget (create_task): Telegram có thể mất tới 10s
-    (timeout mạng), không được chặn alert tiếp theo xử lý trong lúc đó.
+
+def _persistence_error_kind(exc: BaseException) -> str:
+    if isinstance(exc, OSError) and not isinstance(exc, sqlite3.Error):
+        import errno as _errno
+        return sqlite_errors.FULL if exc.errno in (_errno.ENOSPC, _errno.EDQUOT) else sqlite_errors.UNAVAILABLE
+    return sqlite_errors.classify(exc)
+
+
+def _best_effort(what: str, function, *args, **kwargs) -> None:
+    """Health/bookkeeping writes must never take a consumer down when the DB is full."""
+    try:
+        function(*args, **kwargs)
+    except (sqlite3.DatabaseError, OSError) as exc:
+        logger.warning(event("best_effort_write_failed", what=what, reason=sqlite_errors.describe(exc)[:200]))
+
+
+async def run_alert_consumer(alert_bus: Bus, store: Store, ipc: IpcServer,
+                             exporter_box: dict | None = None, *,
+                             queue: "asyncio.Queue | None" = None) -> None:
+    """Alert bus -> SQLite (dedupe) -> IPC -> notifier, supervised (Task 081, U8/U10).
+
+    `queue` must be subscribed by the caller BEFORE any start-up alert is published
+    (S-18: the consumer used to subscribe inside its own task, after `main_async`
+    had already published recovery alerts to nobody). A persistence failure
+    (SQLITE_FULL / ENOSPC / I/O) no longer kills the consumer and the agent: the
+    alert being processed is written to journald in full, still broadcast, and the
+    loop resumes on the same queue after a bounded back-off. This is NOT a durable
+    critical-notice store (Task 084): an alert that could not be persisted exists
+    only in the journal and in connected UIs.
     """
-    q = alert_bus.subscribe()
+    q = queue if queue is not None else alert_bus.subscribe()
+    current: dict = {}
+    backoff = 0.0
+    while True:
+        try:
+            await _alert_consumer_loop(alert_bus, store, ipc, exporter_box, q, current)
+            return
+        except (sqlite3.DatabaseError, OSError) as exc:
+            failed = current.pop("alert", None)
+            kind = _persistence_error_kind(exc)
+            logger.critical(event(
+                "alert_persistence_failed", kind=kind, reason=sqlite_errors.describe(exc)[:300],
+                rule=getattr(failed, "rule_id", None), severity=getattr(failed, "severity", None),
+                subject=getattr(failed, "subject", None),
+                alert=json.dumps(failed.to_dict(), default=str)[:4000] if failed is not None else None))
+            if failed is not None:
+                try:
+                    await ipc.broadcast("alert", failed.to_dict())
+                except Exception:  # noqa: BLE001 - the journal record above is the fallback
+                    pass
+            backoff = min(30.0, max(0.5, backoff * 2))
+            await asyncio.sleep(backoff)
+
+
+async def _alert_consumer_loop(alert_bus: Bus, store: Store, ipc: IpcServer,
+                               exporter_box: dict | None, q, current: dict) -> None:
+    """The unchanged alert pipeline (see `run_alert_consumer`)."""
     scorer = RiskScorer()
     # Mặc định an toàn: ghi nhận quyết định, không bao giờ tự kiềm chế.
     # Cấu hình chỉ được nạp từ file ĐÃ KÝ; thiếu chữ ký thì rơi về audit-only
@@ -365,6 +425,7 @@ async def run_alert_consumer(alert_bus: Bus, store: Store, ipc: IpcServer,
     gray_thresholds = gray_zone.GrayThresholds.from_env()
     while True:
         alert: Alert = await q.get()
+        current["alert"] = alert
         alert = enrich_alert(alert)
         # Ngữ cảnh (giá trị tài sản / lặp lại / threat intel) đọc từ DB — xem
         # store.risk_context và security/scoring.py. Đọc trong thread riêng để
@@ -393,6 +454,8 @@ async def run_alert_consumer(alert_bus: Bus, store: Store, ipc: IpcServer,
             Suppression(item["rule_pattern"], item["subject_pattern"], item["expires_ts"], item["reason"])
             for item in store.active_suppressions()
         ]).reason(alert)
+        if alert.rule_id.startswith(UNSUPPRESSIBLE_RULE_PREFIXES):
+            suppression = None
         alert = replace(
             alert,
             evidence=evidence,
@@ -534,6 +597,8 @@ async def run_event_consumer(
     event_bus: Bus, alert_bus: Bus, store: Store, detectors: list, ipc: IpcServer,
     live: LiveStats | None = None, exporter_box: dict | None = None,
     evidence_feed: "LiveEvidenceFeed | None" = None,
+    governor: PersistenceGovernor | None = None,
+    monitor: StorageMonitor | None = None,
 ) -> None:
     """Collector -> Event bus -> ghi SQLite thô -> mỗi detector -> Alert bus (nếu có).
 
@@ -546,6 +611,12 @@ async def run_event_consumer(
     """
     q = event_bus.subscribe()
     graph_failures = 0
+    # Task 081 (U10 / P-10): a write failure (SQLITE_FULL, ENOSPC, I/O) used to kill
+    # this task and with it the agent - a restart loop under a full disk. Now the
+    # failure is counted and reported, the event that could not be stored is still
+    # given to the detectors, and the loop backs off instead of spinning.
+    governor = governor if governor is not None else PersistenceGovernor()
+    backoff = 0.0
     while True:
         ev: Event = await q.get()
         # Event + graph trong MỘT commit (Store.ingest_event): đo trên bản sao
@@ -559,10 +630,14 @@ async def run_event_consumer(
         # Lỗi ở đây KHÔNG được làm mất event. Graph là lớp phân tích thêm; nếu
         # nó hỏng thì detection hiện có vẫn phải chạy nguyên vẹn — cùng nguyên
         # tắc với AI ở Phase 2, và nó áp dụng ngay từ bây giờ.
+        persisted_ok = False
         try:
-            await asyncio.to_thread(store.ingest_event, ev)
-            graph_failures = 0
+            if governor.should_persist(ev.source, ev.kind):
+                await asyncio.to_thread(store.ingest_event, ev)
+                persisted_ok = True
+                graph_failures = 0
         except GraphIngestError as exc:
+            persisted_ok = True                       # the event itself WAS stored
             graph_failures += 1
             logger.warning("Không dựng được evidence graph cho %s/%s: %s",
                            ev.source, ev.kind, exc)
@@ -570,10 +645,36 @@ async def run_event_consumer(
             # tục, tab Sức khoẻ phải nói ra — nếu không, người dùng sẽ mở tab
             # điều tra sau hai tuần và thấy một graph rỗng mà không hiểu vì sao.
             if graph_failures in (1, 10, 100) or graph_failures % 1000 == 0:
-                store.set_collector_health(
-                    "evidence_graph", "sqlite", False,
-                    f"{graph_failures} lần dựng graph thất bại; gần nhất: {exc}",
-                )
+                _best_effort("evidence_graph_health", store.set_collector_health,
+                             "evidence_graph", "sqlite", False,
+                             f"{graph_failures} lần dựng graph thất bại; gần nhất: {exc}")
+        except (sqlite3.DatabaseError, OSError) as exc:
+            kind = _persistence_error_kind(exc)
+            reason = sqlite_errors.describe(exc)
+            governor.record_failure(kind, reason)
+            if kind == sqlite_errors.CORRUPT and hasattr(store, "mark_corruption_suspected"):
+                _best_effort("corruption_marker", store.mark_corruption_suspected, reason)
+            if governor.consecutive_failures in (1, 10, 100) or governor.consecutive_failures % 1000 == 0:
+                logger.critical(event("event_persistence_failed", kind=kind, reason=reason[:300],
+                                      consecutive=governor.consecutive_failures, source=ev.source, kind_=ev.kind))
+                state, detail = governor.health()
+                _best_effort("telemetry_persistence_health", store.set_collector_health,
+                             "telemetry_persistence", "sqlite", False, detail, state=state)
+            change = governor.update(monitor)
+            if change is not None:
+                logger.critical(event("telemetry_pause", **{k: v for k, v in change.items() if k != "skipped"}))
+            backoff = min(30.0, max(0.5, backoff * 2))
+            await asyncio.sleep(backoff)
+        if persisted_ok:
+            backoff = 0.0
+            if governor.record_success(ev.source, ev.kind, ev.ts):
+                state, detail = governor.health()
+                logger.warning(event("event_persistence_recovered", detail=detail[:300]))
+                _best_effort("telemetry_persistence_health", store.set_collector_health,
+                             "telemetry_persistence", "sqlite", state == "running", detail, state=state)
+            change = governor.update(monitor)
+            if change is not None:
+                logger.warning(event("telemetry_pause", **{k: v for k, v in change.items() if k != "skipped"}))
         if live is not None:
             # Đếm trong bộ nhớ ngay tại đây: đây là chỗ DUY NHẤT mọi event đi
             # qua, và đếm ở đây thì không phải hỏi lại database câu nào.
@@ -584,7 +685,10 @@ async def run_event_consumer(
                 # Ghi đĩa trong thread riêng: thư mục người dùng chọn có thể
                 # nằm trên ổ ngoài hay ổ mạng, và một lần ghi chậm ở đây sẽ
                 # làm nghẽn TOÀN BỘ đường event của Shield.
-                await asyncio.to_thread(exporter.write, ev.to_dict())
+                try:
+                    await asyncio.to_thread(exporter.write, ev.to_dict())
+                except OSError as exc:
+                    logger.warning(event("log_export_write_failed", reason=str(exc)[:200]))
         if ev.source == "journal":
             await ipc.broadcast("log_event", ev.to_dict())
         if evidence_feed is not None:
@@ -592,7 +696,15 @@ async def run_event_consumer(
             # duy nhất và quan trọng nhất so với dòng `broadcast` phía trên.
             evidence_feed.offer(ev)
         for detector in detectors:
-            for alert in detector.handle_event(ev):
+            try:
+                produced = list(detector.handle_event(ev))
+            except (sqlite3.DatabaseError, OSError) as exc:
+                # A detector that reads the database must not take the consumer down
+                # when the database is unavailable; the other detectors still run.
+                logger.warning(event("detector_storage_error", detector=type(detector).__name__,
+                                     reason=sqlite_errors.describe(exc)[:200]))
+                continue
+            for alert in produced:
                 # Gắn nguồn gốc + hạ trần severity cho nguồn không xác thực.
                 # Một chỗ duy nhất, xem security/trust.py.
                 await alert_bus.publish(trust.stamp_alert(alert, ev))
@@ -678,7 +790,79 @@ def backup_keep_count() -> int:
         return 3
 
 
-async def maintenance_loop(store: Store, alert_bus: Bus) -> None:
+def _storage_alert(store: Store, transition: dict, monitor: StorageMonitor) -> Alert:
+    """Alert for one storage level transition (Task 081, U7)."""
+    signal, level = transition["signal"], transition["level"]
+    direction = transition["direction"]
+    severity = {"critical": "critical", "high": "warning", "warning": "warning",
+                "unknown": "warning"}.get(level, "info")
+    if direction in ("recovered", "improved"):
+        severity = "info"
+    labels = {"wal": "Shield write-ahead log (WAL)", "disk": "Shield database disk"}
+    value = transition.get("value")
+    if signal == "wal":
+        shown = "unmeasured" if value is None else f"{value / 2**20:.1f} MiB"
+        meaning = ("Readers are preventing checkpoints. Backups and long reads are postponed; "
+                   "no evidence is deleted to compensate. The thresholds are alarms, not a size cap.")
+    else:
+        shown = "unmeasured" if value is None else f"{value:.1f} % used"
+        meaning = ("Low-value telemetry persistence pauses at the critical level; detection continues "
+                   "and alerts, incidents and the forensic ledger are never trimmed for space.")
+    return Alert(
+        now(), f"SHIELD_STORAGE_{signal.upper()}_{level.upper()}", severity,
+        f"{labels[signal]}: {level.upper()}" + (" (recovered)" if direction == "recovered" else ""),
+        f"{labels[signal]} is {level} ({shown}; previously {transition['previous']}). {meaning}"
+        + (f" Measurement errors: {'; '.join(transition.get('errors') or [])}" if level == "unknown" else ""),
+        str(store.path),
+        evidence={"observed": True, "signal": signal, "level": level, "previous": transition["previous"],
+                  "direction": direction, "value": value, "storage": monitor.snapshot(),
+                  "notify_always": level in ("high", "critical", "unknown") and direction == "worsened"},
+        playbook=["snapshot_state"],
+    )
+
+
+async def storage_watch_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor,
+                             governor: PersistenceGovernor, interval_s: float = 60.0) -> None:
+    """Measure WAL and disk every minute; alert only on transitions (Task 081, U7)."""
+    while True:
+        try:
+            sample = await asyncio.to_thread(storage_health.sample, store.path)
+            for transition in monitor.observe(sample):
+                logger.warning(event("storage_level", **{k: v for k, v in transition.items() if k != "errors"}))
+                await alert_bus.publish(_storage_alert(store, transition, monitor))
+            if monitor.wal.level in (storage_health.HIGH, storage_health.CRITICAL):
+                # P-09 high/critical: only SAFE, BOUNDED maintenance - one PASSIVE
+                # checkpoint on a dedicated connection. Never deletion.
+                result = await asyncio.to_thread(store.checkpoint_wal, "PASSIVE")
+                logger.info(event("storage_bounded_checkpoint", **result))
+            change = governor.update(monitor)
+            if change is not None:
+                logger.critical(event("telemetry_pause", **{k: v for k, v in change.items() if k != "skipped"}))
+                await alert_bus.publish(Alert(
+                    now(), "SHIELD_STORAGE_TELEMETRY_" + ("PAUSED" if change["paused"] else "RESUMED"),
+                    "warning" if change["paused"] else "info",
+                    "Low-value telemetry persistence " + ("paused" if change["paused"] else "resumed"),
+                    f"{change['reason']}. Classes: {', '.join(change.get('classes') or sorted(governor.skipped))}. "
+                    "Detection keeps evaluating these events; only their storage is paused.",
+                    str(store.path), evidence={"observed": True, **change, "storage": monitor.snapshot(),
+                                               "notify_always": bool(change["paused"])},
+                    playbook=["snapshot_state"]))
+            snap = monitor.snapshot()
+            _best_effort("storage_wal_health", store.set_system_health, "storage_wal",
+                         snap["wal_mib"] if snap["wal_mib"] is not None else -1, "MiB",
+                         snap["wal_level"], json.dumps(snap, default=str)[:1000])
+            _best_effort("storage_disk_health", store.set_system_health, "storage_disk",
+                         snap["used_percent"] if snap["used_percent"] is not None else -1, "%",
+                         snap["disk_level"], json.dumps(snap, default=str)[:1000])
+            state, detail = governor.health()
+            _best_effort("telemetry_persistence_health", store.set_collector_health,
+                         "telemetry_persistence", "sqlite", state == "running", detail, state=state)
+        except Exception as exc:  # noqa: BLE001 - the watcher must outlive any single failure
+            logger.exception(event("storage_watch_failed", error=type(exc).__name__))
+        await asyncio.sleep(interval_s)
+
+
+async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor | None = None) -> None:
     """Retention, integrity, and daily backup without pruning forensic evidence."""
     policy = RetentionPolicy.from_env()
     pass_number = 0
@@ -704,18 +888,50 @@ async def maintenance_loop(store: Store, alert_bus: Bus) -> None:
             # nóng). Trước đây nó chạy ở MỌI lượt — kể cả các lượt "còn việc"
             # cách nhau một phút — và trên kết nối chung, tức giữ khoá mà ping
             # watchdog cần. Giờ: kết nối đọc riêng, tối đa một lần mỗi ngày.
+            if result.get("size_cap_stalled"):
+                stall = result.get("size_cap_stall_detail") or {}
+                if stall.get("reason") == "no_eligible_telemetry":
+                    # Task 081-R1 (P2-01): only protected evidence is left above the cap.
+                    stall_title = "Database size cap not met: only protected evidence remains"
+                    stall_text = ("The data pages are above the size cap, but no eligible ordinary "
+                                  "telemetry is left to trim. Incident evidence is never deleted to "
+                                  "meet the cap. ")
+                else:
+                    stall_title = "Database size cap stopped: deletion was not reclaiming space"
+                    stall_text = ("The size cap deleted one probe batch of ordinary telemetry but the "
+                                  "data-page metric did not fall, so it stopped instead of deleting "
+                                  "more history. ")
+                await alert_bus.publish(Alert(
+                    now(), "SHIELD_STORAGE_SIZE_CAP_STALLED", "warning", stall_title,
+                    stall_text + f"Detail: {json.dumps(stall, default=str)}",
+                    str(store.path), evidence={"observed": True, **(result.get("size_cap_stall_detail") or {})},
+                    playbook=["snapshot_state"]))
+            # Task 081 (P-09): the daily live integrity read and the daily backup are
+            # the remaining LONG readers. At WAL warning or above (or WAL unknown)
+            # they are postponed - a long reader is exactly what pins the WAL.
+            # (Verification on a backup copy replaces this in Task 082/083.)
+            defer = monitor is not None and monitor.defer_expensive_reads
+            wal_level_text = monitor.wal.level if monitor is not None else "unknown"
             last_integrity = float(store.get_baseline("database_last_integrity_check") or 0)
-            if time.time() - last_integrity >= INTEGRITY_CHECK_INTERVAL_S:
+            if defer and time.time() - last_integrity >= INTEGRITY_CHECK_INTERVAL_S:
+                steps["integrity_deferred"] = 0.0
+                store.set_system_health("database_integrity", -1, "boolean", "unknown",
+                                        f"postponed: WAL level {wal_level_text}")
+            elif time.time() - last_integrity >= INTEGRITY_CHECK_INTERVAL_S:
                 step_started = time.monotonic()
-                integrity_ok, integrity_message = await asyncio.to_thread(
-                    store.check_integrity, separate_connection=True)
+                status, integrity_message = await asyncio.to_thread(store.integrity_status, quick=False)
                 steps["integrity_check"] = time.monotonic() - step_started
-                store.set_baseline("database_last_integrity_check", str(time.time()))
+                integrity_ok = status == "ok"
+                if status in ("ok", "corrupt"):
+                    store.set_baseline("database_last_integrity_check", str(time.time()))
+                # busy / unavailable / full are NOT corruption: report UNKNOWN, retry next pass.
                 store.set_system_health(
-                    "database_integrity", 1 if integrity_ok else 0, "boolean",
-                    "healthy" if integrity_ok else "failed", integrity_message,
+                    "database_integrity", 1 if integrity_ok else (0 if status == "corrupt" else -1), "boolean",
+                    "healthy" if integrity_ok else ("failed" if status == "corrupt" else "unknown"),
+                    integrity_message,
                 )
-                if not integrity_ok:
+                if status == "corrupt":
+                    _best_effort("corruption_marker", store.mark_corruption_suspected, integrity_message)
                     await alert_bus.publish(Alert(
                         now(), "SHIELD_DATABASE_INTEGRITY_FAILED", "critical",
                         "Shield database integrity check failed", integrity_message,
@@ -725,7 +941,11 @@ async def maintenance_loop(store: Store, alert_bus: Bus) -> None:
                     ))
             automatic_backup = store.get_baseline("automatic_backup_enabled") != "0"
             last_backup = float(store.get_baseline("database_last_backup") or 0)
-            if automatic_backup and time.time() - last_backup >= 86400:
+            if automatic_backup and defer and time.time() - last_backup >= 86400:
+                steps["backup_deferred"] = 0.0
+                store.set_system_health("last_backup", last_backup, "unix_ts", "degraded",
+                                        f"daily backup postponed: WAL level {wal_level_text}")
+            elif automatic_backup and time.time() - last_backup >= 86400:
                 backup_path = store.path.parent / "backups" / f"shield-{int(time.time())}.db"
                 step_started = time.monotonic()
                 await asyncio.to_thread(store.backup_database, backup_path)
@@ -746,8 +966,26 @@ async def maintenance_loop(store: Store, alert_bus: Bus) -> None:
                 store.set_baseline("database_last_backup", str(time.time()))
                 store.set_system_health("last_backup", time.time(), "unix_ts", "healthy", str(backup_path))
             checkpoint_path = Path(os.environ.get("SHIELD_FORENSIC_CHECKPOINT", str(store.path) + ".checkpoint.json"))
-            await asyncio.to_thread(store.create_forensic_checkpoint, checkpoint_path)
-            used_mb = store.database_used_bytes() / 2**20
+            # Task 081-R1 (P2-02): the checkpoint result is recorded truthfully. An
+            # indeterminate publication (directory fsync failed after rename) or a
+            # refused/failed write is NEVER reported as a durable checkpoint.
+            try:
+                await asyncio.to_thread(store.create_forensic_checkpoint, checkpoint_path)
+            except PublicationIndeterminateError as exc:
+                logger.critical(event("forensic_checkpoint_indeterminate", path=str(checkpoint_path),
+                                      error=str(exc), cause=repr(exc.__cause__)))
+                _best_effort("forensic_checkpoint_health", store.set_system_health, "forensic_checkpoint",
+                             time.time(), "unix_ts", "unknown",
+                             f"published but NOT confirmed durable: {exc}")
+            except OSError as exc:
+                logger.critical(event("forensic_checkpoint_failed", path=str(checkpoint_path),
+                                      error=repr(exc)))
+                _best_effort("forensic_checkpoint_health", store.set_system_health, "forensic_checkpoint",
+                             time.time(), "unix_ts", "failed", f"not written: {exc!r}")
+            else:
+                _best_effort("forensic_checkpoint_health", store.set_system_health, "forensic_checkpoint",
+                             time.time(), "unix_ts", "healthy", "written and directory fsync-ed")
+            used_mb = store.database_page_bytes() / 2**20          # enforcement metric (data pages)
             cap_mb = policy.database_max_bytes / 2**20
             total_s = time.monotonic() - pass_started
             logger.log(
@@ -3571,17 +3809,44 @@ async def main_async(args: argparse.Namespace) -> None:
 
     event_bus: Bus[Event] = Bus(max_queue_size=8192, overflow_policy="drop_oldest")
     alert_bus: Bus[Alert] = Bus(max_queue_size=2048, overflow_policy="drop_oldest")
+    # Task 081 (U8, S-18): the alert consumer's queue exists BEFORE anything can be
+    # published - start-up and recovery alerts used to be published to nobody.
+    alert_queue = alert_bus.subscribe()
     # recover_corrupt=True: agent nền phải sống sót qua một DB hỏng (mục B3).
     # File hỏng được dời sang một bên làm bằng chứng, không bao giờ bị xoá.
     # Agent la tien trinh DUY NHAT duoc doi schema. Xem Store.__init__.
-    store = Store(recover_corrupt=True, allow_migration=True)
+    # Task 081 (U2): only a GENUINELY corrupt file reaches recovery. A busy, locked,
+    # unreadable or full database stops the agent loudly (exit 75, systemd retries
+    # within StartLimit, Guardian reports it) and is never renamed or replaced.
+    db_path = default_db_path()
+    deep_check = Store.corruption_suspected(db_path)
+    if deep_check:
+        logger.critical(event("corruption_marker_found", path=str(Store.corruption_marker_path(db_path)),
+                              action="deep integrity check before opening"))
+    try:
+        store = Store(db_path, recover_corrupt=True, allow_migration=True, defer_integrity=not deep_check)
+    except DatabaseUnavailableError as exc:
+        logger.critical(event("database_unavailable_at_start", kind=exc.kind, reason=str(exc)[:500]))
+        raise SystemExit(EXIT_DATABASE_UNAVAILABLE) from exc
+    if deep_check:
+        # Either the deep check passed (suspicion not confirmed) or recovery already
+        # quarantined the confirmed-corrupt file; the marker has done its job.
+        logger.warning(event("corruption_marker_resolved", recovered=bool(store.recovery)))
+        store.clear_corruption_marker()
     log_startup_banner(store, args)
     retired = store.retire_stale_health()
     if retired:
         logger.info("Dọn %d dòng sức khoẻ không ai cập nhật quá 7 ngày: %s", len(retired), retired)
+    startup_alerts: list[Alert] = []
     ledger_ok, bad_record, ledger_message = store.verify_forensic_ledger()
     if not ledger_ok:
         logger.critical("FORENSIC LEDGER INVALID at record %s: %s", bad_record, ledger_message)
+        # Task 081 (U8, S-05): unsafe start-up conditions are ALERTS, not only log lines.
+        startup_alerts.append(Alert(
+            now(), "SHIELD_FORENSIC_LEDGER_INVALID", "critical", "Forensic ledger verification failed",
+            f"The forensic ledger failed verification at record {bad_record}: {ledger_message}",
+            str(store.path), evidence={"observed": True, "record": bad_record, "reason": ledger_message,
+                                       "notify_always": True}, playbook=["snapshot_state"]))
     else:
         logger.info("Forensic ledger: %s", ledger_message)
     checkpoint_path = Path(os.environ.get("SHIELD_FORENSIC_CHECKPOINT", str(store.path) + ".checkpoint.json"))
@@ -3589,6 +3854,12 @@ async def main_async(args: argparse.Namespace) -> None:
         checkpoint_ok, checkpoint_message = store.verify_forensic_checkpoint(checkpoint_path)
         if not checkpoint_ok:
             logger.critical("FORENSIC CHECKPOINT INVALID: %s", checkpoint_message)
+            startup_alerts.append(Alert(
+                now(), "SHIELD_FORENSIC_CHECKPOINT_INVALID", "critical", "Forensic checkpoint is invalid",
+                f"The forensic checkpoint {checkpoint_path} failed verification: {checkpoint_message}",
+                str(store.path), evidence={"observed": True, "path": str(checkpoint_path),
+                                           "reason": checkpoint_message, "notify_always": True},
+                playbook=["snapshot_state"]))
     # ipc gán ngay dưới, trước khi bất kỳ collector nào chạy: IpcServer cần
     # traffic_manager trong handler của nó, nên một trong hai phải dựng trước.
     traffic_manager = TrafficManager(None, interface=own_iface)  # type: ignore[arg-type]
@@ -3824,12 +4095,15 @@ async def main_async(args: argparse.Namespace) -> None:
         store.set_collector_health("fleet_control", "standalone", True, "offline standalone mode")
     # Phải dựng TRƯỚC vòng tiêu thụ event vì vòng đó ghi số vào đây.
     alert_consumer_task = asyncio.create_task(
-        run_alert_consumer(alert_bus, store, ipc, exporter_box)
+        run_alert_consumer(alert_bus, store, ipc, exporter_box, queue=alert_queue)
     )
+    storage_monitor = StorageMonitor()
+    persistence_governor = PersistenceGovernor()
     evidence_feed = LiveEvidenceFeed()
     event_consumer_task = asyncio.create_task(
         run_event_consumer(event_bus, alert_bus, store, detectors, ipc, live,
-                           exporter_box, evidence_feed)
+                           exporter_box, evidence_feed,
+                           governor=persistence_governor, monitor=storage_monitor)
     )
     evidence_feed_task = asyncio.create_task(live_evidence_loop(evidence_feed, ipc))
 
@@ -3845,6 +4119,8 @@ async def main_async(args: argparse.Namespace) -> None:
         # luôn kèm việc cần làm — một chỗ duy nhất quyết định câu chữ.
         for problem in detect_problems(recovery=store.recovery):
             await alert_bus.publish(problem_to_alert(problem))
+    for startup_alert in startup_alerts:
+        await alert_bus.publish(startup_alert)
 
     supervisor = CollectorSupervisor(store, alert_bus)
     tasks = [
@@ -3873,7 +4149,9 @@ async def main_async(args: argparse.Namespace) -> None:
         asyncio.create_task(evasion_loop(store, ipc, own_iface)),
         # Tarpit phòng thủ — cũng không mở cổng nào cho tới khi tự bật.
         asyncio.create_task(tarpit_loop(store, ipc, alert_bus, tarpit_manager)),
-        asyncio.create_task(maintenance_loop(store, alert_bus)),
+        asyncio.create_task(maintenance_loop(store, alert_bus, storage_monitor)),
+        # Task 081 (U7): WAL / disk levels every minute, alerts on transitions only.
+        asyncio.create_task(storage_watch_loop(store, alert_bus, storage_monitor, persistence_governor)),
         asyncio.create_task(heartbeat_loop(store, event_bus, alert_bus)),
         asyncio.create_task(tamper_monitor_loop(alert_bus, store)),
         asyncio.create_task(problem_watch_loop(store, alert_bus, ipc, syslog_collector, live)),

@@ -26,6 +26,9 @@ def test_diagnostic_bundle_contains_only_sanitized_operational_data(tmp_path, mo
         parsed = json.loads(payload)
     assert b"must-not-leak" not in payload
     assert "database content" in manifest["excluded"]
-    assert parsed["database"]["integrity_ok"] is True
+    # Task 081 (U16): diagnostics no longer scans the live database. A fresh store has
+    # no recorded verdict, so integrity is UNVERIFIED (None) - never assumed healthy.
+    assert parsed["database"]["integrity_ok"] is None
+    assert parsed["database"]["integrity_state"] == "unverified"
     assert "collector_health" in parsed
     store.close()

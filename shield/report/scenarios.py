@@ -179,6 +179,14 @@ INTENTIONAL_UNKNOWN: dict[str, str] = {
         "sức khoẻ nội bộ — đã có `collector_health` và `detect_problems` lo",
     "SHIELD_DATABASE_INTEGRITY_FAILED":
         "sức khoẻ nội bộ — cùng lý do trên",
+    # Task 081: tự bảo vệ lưu trữ / sổ pháp chứng lúc khởi động — sức khoẻ nội bộ,
+    # cùng loại với SHIELD_DATABASE_INTEGRITY_FAILED, không phải kịch bản sự cố.
+    "SHIELD_FORENSIC_LEDGER_INVALID":
+        "sức khoẻ nội bộ — sổ pháp chứng không qua kiểm tra lúc khởi động",
+    "SHIELD_FORENSIC_CHECKPOINT_INVALID":
+        "sức khoẻ nội bộ — checkpoint pháp chứng không hợp lệ lúc khởi động",
+    "SHIELD_STORAGE_SIZE_CAP_STALLED":
+        "sức khoẻ lưu trữ — trần dung lượng dừng vì xoá không thu hồi được",
 }
 
 # Họ `rule_id` sinh động, khai theo TIỀN TỐ. `problems.py` dựng id bằng
@@ -188,6 +196,9 @@ INTENTIONAL_UNKNOWN: dict[str, str] = {
 # báo cáo sự cố an ninh cho "collector đang chậm" là một báo cáo sai loại.
 INTENTIONAL_UNKNOWN_PREFIXES: dict[str, str] = {
     "SHIELD_PROBLEM_": "sức khoẻ nội bộ — `detect_problems` đã lo",
+    # Task 081: `SHIELD_STORAGE_{WAL|DISK}_{LEVEL}` và `SHIELD_STORAGE_TELEMETRY_*`
+    # dựng bằng f-string — mức WAL/đĩa của chính Shield, không phải sự cố an ninh.
+    "SHIELD_STORAGE_": "sức khoẻ lưu trữ nội bộ — `storage_health` đã lo",
 }
 
 

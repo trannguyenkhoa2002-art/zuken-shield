@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import os
+import stat
 import hashlib
 import hmac
 import json
@@ -23,7 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from shield.common import sdnotify
+from shield.common import sdnotify, sqlite_errors
 from shield.common.diaglog import LockSnapshot, RateLimiter, TrackedRLock, event
 from shield.common.models import Alert, Event
 from shield.ai.audit import AI_AUDIT_INDEXES, AI_AUDIT_SCHEMA
@@ -83,6 +85,28 @@ GRAPH_FIRST_ORPHAN_RATIO = 0.5
 GRAPH_PRUNE_CURSOR_KEY = "graph_prune_cursor"
 GRAPH_ENTITY_CURSOR_KEY = "graph_entity_prune_cursor"
 SIZE_CAP_DELETE_CHUNK = 1_000
+# Convergence guard for the size cap (Task 081, U5). A deletion batch must lower the
+# DATA-PAGE metric by at least this fraction of what the deleted rows plausibly
+# occupied; otherwise deletion is not reclaiming anything (pinned WAL, metric fault,
+# space held elsewhere) and the pass stops and reports instead of deleting more.
+SIZE_CAP_MIN_PROGRESS_BYTES = 4096
+
+# Non-destructive start-up (Task 081, U2). A busy / locked / unavailable database is
+# retried a bounded number of times and then reported as UNAVAILABLE - never renamed,
+# quarantined or replaced. Worst case ≈ RETRIES × (timeout + back-off) ≈ 40 s, well
+# inside the unit's TimeoutStartSec.
+STARTUP_BUSY_TIMEOUT_S = 5.0
+STARTUP_BUSY_RETRIES = 4
+# Explicit, safe recovery path for GENUINE corruption (Task 081, U2). Ordinary opens no
+# longer scan the file, so mid-file corruption is not seen at open. When SQLite itself
+# reports SQLITE_CORRUPT/NOTADB at runtime (or the daily verdict is "corrupt"), the
+# agent records this marker; the NEXT agent start performs one deep check and only a
+# confirmed corruption reaches quarantine. A lock can never create the marker.
+CORRUPTION_MARKER_SUFFIX = ".corruption-suspected"
+# Dedicated checkpoint connection (Task 081, U6): never waits under the shared lock.
+CHECKPOINT_BUSY_TIMEOUT_MS = 250
+# Bounded incremental vacuum: at most this many free pages returned per call.
+INCREMENTAL_VACUUM_PAGES = 2048
 
 SCHEMA_VERSION = 11
 CONFIG_SCHEMA_VERSION = 1
@@ -94,6 +118,183 @@ class GraphIngestError(RuntimeError):
 
 class DatabaseIntegrityError(RuntimeError):
     """Raised without modifying the original database when SQLite is corrupt."""
+
+
+class DatabaseUnavailableError(RuntimeError):
+    """The database is temporarily unusable (busy, locked, I/O, full) - NOT corrupt.
+
+    The agent must stop loudly (systemd restarts it, Guardian reports it); it must
+    never quarantine a healthy file because of this (2026-10-06 incident)."""
+
+    def __init__(self, message: str, kind: str = sqlite_errors.UNAVAILABLE) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+class UnsafePathError(PermissionError):
+    """A private write was REFUSED before anything was published (Task 081-R1, P2-02).
+
+    Raised for a symlinked or non-directory path component, a directory outside the
+    trusted state root, or a directory whose owner/permissions are not trusted."""
+
+
+class PublicationIndeterminateError(OSError):
+    """The file was renamed into place but its directory could not be fsync-ed.
+
+    The new content IS visible under the final name (`published` is True), but it
+    is NOT confirmed durable: after a crash the old content or no file may be
+    found. Callers must not treat this as a verified durable write, and must not
+    delete the possibly-published file. The underlying error is `__cause__`."""
+
+    def __init__(self, path: Path, cause: OSError) -> None:
+        super().__init__(cause.errno, f"publication of {path} is indeterminate: directory fsync "
+                                      f"failed after rename ({cause.strerror or cause})")
+        self.path = path
+        self.published = True
+
+
+def _open_dir_component(parent_fd: int, name: str) -> int:
+    """Open ONE directory component relative to `parent_fd`, never following a symlink."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                       dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise UnsafePathError(errno.EPERM, f"path component {name!r} is a symlink or not a "
+                                               f"directory; refusing to traverse it") from exc
+        raise
+
+
+def _check_trusted_directory(fd: int, label: str, *, ancestor: bool, filesystem_root: bool) -> None:
+    """Ownership/permission policy for a directory on the way to a private write.
+
+    * every directory must be owned by root or by this process' effective user
+      (the filesystem root `/` is the trust anchor and is exempt from the owner rule);
+    * ANCESTORS of the trusted state root must not be writable by group/others
+      unless the sticky bit is set (e.g. `/tmp`), so nobody else can rename them;
+    * the trusted root and directories below it must not be world-writable. Group
+      write IS allowed there: the deployed state directory is `0770 root:shield`
+      (StateDirectoryMode). That group's write access is the open P0 S-19 issue
+      (Task 085); the writer stays safe against it because every component is
+      opened no-follow and owner-checked, temporary names are random and O_EXCL,
+      and publication is a rename relative to the already-open directory fd."""
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafePathError(errno.EPERM, f"{label} is not a directory")
+    if not filesystem_root and st.st_uid not in (0, os.geteuid()):
+        raise UnsafePathError(errno.EPERM, f"{label} is owned by uid {st.st_uid}, not root or the "
+                                           f"service user; refusing to write beneath it")
+    if ancestor:
+        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            raise UnsafePathError(errno.EPERM, f"{label} is writable by group/others without the "
+                                               f"sticky bit; refusing to trust it as an ancestor")
+    elif st.st_mode & 0o002:
+        raise UnsafePathError(errno.EPERM, f"{label} is world-writable; refusing to write beneath it")
+
+
+def _open_trusted_directory(root: Path, directory: Path, *, create: bool = True) -> int:
+    """Return an fd for `directory`, reached component by component from `/` (R1).
+
+    `root` is the TRUSTED STATE ROOT (the database directory for the Store, the
+    state directory for the Guardian). It must already exist - it is provisioned
+    by systemd `StateDirectory=` / the installer, never created here. `directory`
+    must be `root` or lie beneath it (checked lexically on absolute paths; `..`
+    cannot escape because no component is ever resolved through a symlink).
+    Missing directories BELOW the root are created one at a time with mkdir
+    relative to the already-validated parent fd (mode 0700), then reopened
+    no-follow and validated - nothing is created through an unvalidated path."""
+    root_abs = Path(os.path.abspath(root))
+    dir_abs = Path(os.path.abspath(directory))
+    if dir_abs != root_abs and root_abs not in dir_abs.parents:
+        raise UnsafePathError(errno.EPERM, f"{dir_abs} is outside the trusted state root {root_abs}")
+    root_parts = root_abs.parts[1:]
+    below_root = dir_abs.relative_to(root_abs).parts
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _check_trusted_directory(fd, "/", ancestor=bool(root_parts), filesystem_root=True)
+        walked = Path("/")
+        for index, name in enumerate(root_parts):
+            walked = walked / name
+            next_fd = _open_dir_component(fd, name)
+            os.close(fd)
+            fd = next_fd
+            _check_trusted_directory(fd, str(walked), ancestor=index < len(root_parts) - 1,
+                                     filesystem_root=False)
+        for name in below_root:
+            walked = walked / name
+            try:
+                next_fd = _open_dir_component(fd, name)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass                      # raced: whatever exists is validated below
+                else:
+                    os.fsync(fd)              # make the new directory entry durable
+                next_fd = _open_dir_component(fd, name)
+            os.close(fd)
+            fd = next_fd
+            _check_trusted_directory(fd, str(walked), ancestor=False, filesystem_root=False)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_private_file(path: Path, data: bytes, *, root: Path) -> None:
+    """Atomically replace `path` with `data`, mode 0600, confined to the trusted `root`.
+
+    Task 081 (U9) + R1 (P2-02). The state directory is writable by group `shield`.
+    A fixed temporary name (`*.tmp`) written with `write_text` let a group member
+    plant a symlink and make a root process overwrite and chmod an arbitrary file
+    (S-20); a symlink in an ANCESTOR component redirected the whole write (R1).
+
+    * the target directory is reached component by component from `/` with
+      O_NOFOLLOW|O_DIRECTORY, and every directory is ownership/permission checked
+      (`_open_trusted_directory`); a symlinked component is refused, not followed;
+    * a RANDOM temporary name is created with O_CREAT|O_EXCL|O_NOFOLLOW relative to
+      that directory fd; the data is written completely and fsync-ed;
+    * rename(2) relative to the same fd replaces the final NAME (a symlink or a
+      hardlink planted at the final name is replaced, never written through);
+    * on any failure BEFORE the rename the temporary file is removed and the old
+      final file is untouched;
+    * the directory is then fsync-ed. If that fails, `PublicationIndeterminateError`
+      is raised: the new file is already visible but not confirmed durable. It is
+      NOT removed (that could destroy the only copy) and success is NOT reported.
+    """
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        raise UnsafePathError(errno.EPERM, f"invalid private file name {path!r}")
+    dfd = _open_trusted_directory(root, path.parent)
+    try:
+        temp_name = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=dfd)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(temp_name, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(temp_name, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            raise PublicationIndeterminateError(path, exc) from exc
+    finally:
+        os.close(dfd)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -633,6 +834,16 @@ class _ThreadSafeConnection:
     def drain_lock_stats(self) -> dict:
         return self._lock.drain_stats()
 
+    def locked(self):
+        """Hold the connection lock across several statements (re-entrant)."""
+        return self._lock
+
+    @property
+    def in_transaction(self) -> bool:
+        """True while this connection has an open SQLite transaction (caller-owned or not)."""
+        with self._lock:
+            return self._conn.in_transaction
+
     def _timed(self, sql: str, run):
         started = time.monotonic()
         self._lock.label(_sql_preview(sql))
@@ -679,10 +890,20 @@ class _ThreadSafeConnection:
 
 
 class Store:
+    # Set by `_enforce_size_cap` when the cap cannot be met safely (reported by `maintain`).
+    _size_cap_stalled: dict[str, Any] | None = None
+
     def __init__(self, path: Path | None = None, *, recover_corrupt: bool = False,
                  # Mac dinh KHONG migrate: chi agent duoc doi schema, va mot mac
                  # dinh "duoc phep" nghia la moi cho goi moi tu dong co quyen do.
-                 allow_migration: bool = False) -> None:
+                 allow_migration: bool = False,
+                 # Task 081 (U2): NO full integrity scan at open. An open-time
+                 # quick_check read the whole file (289 s cold on the host,
+                 # 2026-10-08), held a WAL snapshot for that time and blocked
+                 # start-up. Every ordinary `Store(path)` - agent, UI, Guardian,
+                 # CLI - now only reads the header and schema. A deep check at
+                 # open must be requested explicitly and is meant for OFFLINE files.
+                 defer_integrity: bool = True) -> None:
         """`recover_corrupt=True` là chế độ của agent nền (mục B3 kế hoạch 1.1).
 
         Mặc định vẫn là TỪ CHỐI mở DB hỏng và giữ nguyên file — công cụ dòng
@@ -696,9 +917,14 @@ class Store:
         self.recovery: dict | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         existed = self.path.exists() and self.path.stat().st_size > 0
-        self.conn = _ThreadSafeConnection(sqlite3.connect(self.path, check_same_thread=False))
+        self.conn = _ThreadSafeConnection(
+            sqlite3.connect(self.path, check_same_thread=False, timeout=STARTUP_BUSY_TIMEOUT_S))
         if existed:
-            ok, message = self.check_integrity(quick=True)
+            try:
+                ok, message = self._startup_integrity(deep=not defer_integrity)
+            except BaseException:
+                self.conn.close()
+                raise
             if not ok:
                 self.conn.close()
                 if not recover_corrupt:
@@ -1241,6 +1467,82 @@ class Store:
         """
         return sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=30)
 
+    @property
+    def state_root(self) -> Path:
+        """Trusted state root for private files (Task 081-R1): the database directory.
+
+        In production this is `/var/lib/shield`, provisioned by systemd
+        `StateDirectory=`; private writes are confined beneath it."""
+        return Path(os.path.abspath(self.path)).parent
+
+    @staticmethod
+    def corruption_marker_path(db_path: Path) -> Path:
+        return Path(str(db_path) + CORRUPTION_MARKER_SUFFIX)
+
+    @classmethod
+    def corruption_suspected(cls, db_path: Path) -> bool:
+        return cls.corruption_marker_path(db_path).exists()
+
+    def mark_corruption_suspected(self, reason: str) -> None:
+        """Record a SQLite-reported corruption for a deep check at the next agent start.
+
+        Written through the no-follow private writer; never touches the database."""
+        marker = self.corruption_marker_path(self.path)
+        _write_private_file(marker, json.dumps({"ts": time.time(), "reason": str(reason)[:1000]},
+                                               sort_keys=True).encode("utf-8"), root=self.state_root)
+
+    def clear_corruption_marker(self) -> None:
+        try:
+            os.unlink(self.corruption_marker_path(self.path))
+        except FileNotFoundError:
+            pass
+
+    def _startup_integrity(self, *, deep: bool) -> tuple[bool, str]:
+        """(ok, reason) at open. `ok=False` ONLY for a genuinely corrupt file.
+
+        Busy / locked / I/O / full are retried a bounded number of times and then
+        raised as `DatabaseUnavailableError`: no path from here quarantines a
+        database that is not corrupt. `deep=False` reads only the header and schema.
+        """
+        last: BaseException | None = None
+        for attempt in range(STARTUP_BUSY_RETRIES):
+            try:
+                if deep:
+                    rows = [str(r[0]) for r in self.conn.execute("PRAGMA quick_check(1)").fetchall()]
+                    return rows == ["ok"], ("ok" if rows == ["ok"] else "; ".join(rows[:10]))
+                self.conn.execute("PRAGMA schema_version").fetchone()
+                self.conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+                return True, "ok (header/schema only; full verification deferred)"
+            except (sqlite3.DatabaseError, UnicodeDecodeError, ValueError) as exc:
+                if sqlite_errors.classify(exc) == sqlite_errors.CORRUPT:
+                    return False, sqlite_errors.describe(exc)
+                last = exc
+                logger.warning(event("startup_db_unavailable", attempt=attempt + 1,
+                                     reason=sqlite_errors.describe(exc)[:200]))
+                if attempt + 1 < STARTUP_BUSY_RETRIES:
+                    time.sleep(min(2.0 * (attempt + 1), 10.0))
+        kind = sqlite_errors.classify(last) if last is not None else sqlite_errors.UNAVAILABLE
+        raise DatabaseUnavailableError(
+            f"database temporarily unavailable ({sqlite_errors.describe(last) if last else '?'}); "
+            f"original kept in place at {self.path}", kind)
+
+    def integrity_status(self, *, quick: bool = True) -> tuple[str, str]:
+        """('ok' | 'corrupt' | 'busy' | 'full' | 'unavailable', detail) on a side connection.
+
+        Unlike `check_integrity` (kept for existing callers), a busy or unavailable
+        database is reported as such and never as corrupt."""
+        pragma = "quick_check(1)" if quick else "integrity_check"
+        side = None
+        try:
+            side = self._side_connection()
+            rows = [str(row[0]) for row in side.execute(f"PRAGMA {pragma}").fetchall()]
+        except (sqlite3.DatabaseError, UnicodeDecodeError, ValueError) as exc:
+            return sqlite_errors.classify(exc), sqlite_errors.describe(exc)
+        finally:
+            if side is not None:
+                side.close()
+        return ("ok", "ok") if rows == ["ok"] else ("corrupt", "; ".join(rows[:10]))
+
     def check_integrity(self, *, quick: bool = False,
                         separate_connection: bool = False) -> tuple[bool, str]:
         """Database này còn đọc được không. KHÔNG BAO GIỜ ném ra ngoài.
@@ -1264,9 +1566,11 @@ class Store:
             else:
                 rows = [str(row[0]) for row in self.conn.execute(f"PRAGMA {pragma}").fetchall()]
         except sqlite3.DatabaseError as exc:
-            return False, str(exc)
+            # Task 081: the reason carries the classification, so no caller can
+            # mistake "database is locked" for corruption by reading the text.
+            return False, sqlite_errors.describe(exc)
         except (UnicodeDecodeError, ValueError) as exc:
-            return False, f"kết quả kiểm tra không đọc được (database hỏng nặng): {exc}"
+            return False, f"kết quả kiểm tra không đọc được (database hỏng nặng): {sqlite_errors.describe(exc)}"
         finally:
             if side is not None:
                 side.close()
@@ -2486,11 +2790,13 @@ class Store:
         checkpoint = {"schema_version": 1, "record_id": row[0] if row else 0, "entry_hash": row[1] if row else "0" * 64, "ts": time.time()}
         canonical = json.dumps(checkpoint, sort_keys=True, separators=(",", ":")).encode()
         checkpoint["hmac"] = hmac.new(self._audit_key, canonical, hashlib.sha256).hexdigest() if self._audit_key else ""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(path.suffix + ".tmp")
-        temp.write_text(json.dumps(checkpoint, sort_keys=True), encoding="utf-8")
-        os.chmod(temp, 0o600)
-        os.replace(temp, path)
+        # Task 081-R1 (P2-02): no `mkdir(parents=True)` through unvalidated ancestors.
+        # The checkpoint must live under the trusted state root (the database
+        # directory); missing sub-directories below it are created by the writer
+        # after each parent is validated. A directory-fsync failure raises
+        # `PublicationIndeterminateError` - never a silent "durable" success.
+        _write_private_file(path, json.dumps(checkpoint, sort_keys=True).encode("utf-8"),
+                            root=self.state_root)
         return checkpoint
 
     def verify_forensic_checkpoint(self, path: Path) -> tuple[bool, str]:
@@ -2560,6 +2866,7 @@ class Store:
         self._compact("PASSIVE", vacuum=False)
         trimmed = 0
         self._size_cap_graph_pruned: dict = {}
+        self._size_cap_stalled = None
         if database_max_bytes > 0:
             trimmed = self._enforce_size_cap(int(database_max_bytes))
             events += trimmed
@@ -2573,7 +2880,7 @@ class Store:
         graph_pruned = {"edges_removed": 0, "entities_removed": 0, "evidence_removed": 0}
         # `database_used_bytes() > cap` sau khi cắt: `_enforce_size_cap` đã
         # chọn dọn graph thay vì xoá event, và vẫn còn phải dọn tiếp.
-        over_cap = database_max_bytes > 0 and self.database_used_bytes() > int(database_max_bytes)
+        over_cap = database_max_bytes > 0 and self.database_page_bytes() > int(database_max_bytes)
         if events or trimmed or over_cap:
             graph_pruned = self._prune_graph_slice(
                 older_than_ts=now_ts - alert_days * 86400)
@@ -2591,17 +2898,21 @@ class Store:
         # quay lại sớm thay vì ngủ tiếp sáu tiếng trong lúc database vẫn ở trên
         # trần — nếu không, việc chặn trần chỉ đổi một lần treo dài thành một
         # đống rác không bao giờ được dọn.
+        stalled = self._size_cap_stalled
         more_work = bool(
             events >= RETENTION_DELETE_LIMIT
             or alerts >= RETENTION_DELETE_LIMIT
             or not graph_pruned.get("complete", True)
-            or (database_max_bytes > 0
-                and self.database_used_bytes() > int(database_max_bytes))
+            # A stalled cap must NOT bring the loop back for more deletion.
+            or (database_max_bytes > 0 and stalled is None
+                and self.database_page_bytes() > int(database_max_bytes))
         )
         return {
             "events_deleted": events, "alerts_deleted": alerts,
             "snapshots_deleted": snapshots, "intel_deleted": intel,
             "events_trimmed_for_size": trimmed,
+            "size_cap_stalled": stalled is not None,
+            "size_cap_stall_detail": stalled,
             # Cộng cả lát graph mà `_enforce_size_cap` đã dọn thay cho việc
             # xoá event — thiếu phần đó thì báo cáo sức khoẻ thấp hơn thực tế.
             "graph_edges_deleted": graph_pruned["edges_removed"]
@@ -2642,17 +2953,47 @@ class Store:
         checkpoint định kỳ, nên bỏ qua một lần là vô hại; hỏng cả lượt thì không.
         """
         if checkpoint:
-            for mode in dict.fromkeys((checkpoint, "PASSIVE")):
-                try:
-                    self.conn.execute(f"PRAGMA wal_checkpoint({mode})")
-                    break
-                except sqlite3.OperationalError as exc:
-                    logger.info("wal_checkpoint(%s) bị từ chối (%s); thử lại ở lượt sau", mode, exc)
+            # Task 081 (U6): on a DEDICATED connection with a short busy timeout.
+            # The old call ran on the shared connection, so a TRUNCATE waiting for a
+            # reader held the process lock for the full 5 s busy timeout - the lock
+            # the watchdog ping needs. A busy checkpoint is normal (a reader is
+            # active) and simply retried on the next pass.
+            result = self.checkpoint_wal(checkpoint)
+            if result.get("error") or result.get("busy"):
+                logger.info(event("wal_checkpoint_deferred", **result))
         if vacuum:
             try:
-                self.conn.execute("PRAGMA incremental_vacuum")
+                # Bounded: at most INCREMENTAL_VACUUM_PAGES free pages per call.
+                self.conn.execute(f"PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES})")
             except sqlite3.OperationalError as exc:
                 logger.info("incremental_vacuum bị từ chối (%s); thử lại ở lượt sau", exc)
+
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> dict:
+        """One WAL checkpoint on a dedicated, short-lived connection (Task 081, U6).
+
+        Never acquires the shared `_ThreadSafeConnection` lock, waits at most
+        CHECKPOINT_BUSY_TIMEOUT_MS for readers, and never raises: the result says
+        whether the checkpoint completed (`busy == 0`) and how far it progressed.
+        """
+        mode = str(mode).upper()
+        if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"unsupported checkpoint mode {mode!r}")
+        started = time.monotonic()
+        conn = None
+        try:
+            conn = sqlite3.connect(self.path, timeout=CHECKPOINT_BUSY_TIMEOUT_MS / 1000.0,
+                                   isolation_level=None, check_same_thread=False)
+            conn.execute(f"PRAGMA busy_timeout={CHECKPOINT_BUSY_TIMEOUT_MS}")
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+            busy, log_frames, checkpointed = (int(v) for v in row)
+            return {"mode": mode, "busy": busy, "log_frames": log_frames,
+                    "checkpointed_frames": checkpointed, "took_s": round(time.monotonic() - started, 4)}
+        except sqlite3.DatabaseError as exc:
+            return {"mode": mode, "error": sqlite_errors.describe(exc),
+                    "kind": sqlite_errors.classify(exc), "took_s": round(time.monotonic() - started, 4)}
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _enforce_size_cap(self, maximum_bytes: int, batch: int = 50_000,
                           max_batches: int = SIZE_CAP_MAX_BATCHES) -> int:
@@ -2679,8 +3020,9 @@ class Store:
         trần sẽ xoá gần như toàn bộ lịch sử thay vì đúng phần cần cắt.
         """
         removed = 0
+        self._size_cap_stalled = None
         for _ in range(max(1, int(max_batches))):
-            if self.database_used_bytes() <= maximum_bytes:
+            if self.database_page_bytes() <= maximum_bytes:
                 break
             # Graph còn cạnh mồ côi thì dọn chúng TRƯỚC, không cắt thêm event.
             #
@@ -2711,21 +3053,70 @@ class Store:
             # Chia nhỏ: mỗi đợt một transaction riêng, nhả khoá kết nối chung
             # giữa các đợt để ping watchdog chen vào được. Đo trên DB thật: một
             # câu xoá 50.000 event giữ khoá 2,1 giây; chia đợt 1.000 dòng: 0,04.
+            # Task 081 (U5) convergence guard: measure the DATA-PAGE metric after
+            # every chunk. If deleting telemetry does not lower it, deletion is not
+            # reclaiming anything and continuing would only destroy history (the
+            # 2026-10-05 incident: 5,000,000 events deleted for nothing). Stop after
+            # the first non-converging chunk and report it.
+            measured = self.database_page_bytes()
             while deleted < batch:
+                # Task 081-R1 (P2-01): an event referenced as INCIDENT EVIDENCE
+                # (`incident_refs.ref_kind='evidence'`, `ref_id = events.event_id`) is
+                # retained security evidence, never eligible telemetry. Selection and
+                # deletion are ONE statement in one write transaction: SQLite takes the
+                # write lock before the statement reads, and in WAL mode a writer always
+                # works on the newest snapshot, so a reference committed by any other
+                # connection is seen. The other direction is `_link_incident_refs`
+                # (Task 081-R2): it validates and inserts in ONE conditional INSERT under
+                # its own SQLite write reservation, so no connection - this Store or
+                # another - can commit a reference to an event this DELETE removed.
                 with self.conn:
                     step = self.conn.execute(
                         "DELETE FROM events WHERE id IN "
-                        "(SELECT id FROM events ORDER BY ts LIMIT ?)",
+                        "(SELECT e.id FROM events e WHERE NOT EXISTS ("
+                        "SELECT 1 FROM incident_refs r "
+                        "WHERE r.ref_kind = 'evidence' AND r.ref_id = e.event_id) "
+                        "ORDER BY e.ts LIMIT ?)",
                         (min(SIZE_CAP_DELETE_CHUNK, batch - deleted),)
                     ).rowcount
                 if not step:
                     break
                 deleted += int(step)
+                now_bytes = self.database_page_bytes()
+                if measured - now_bytes < SIZE_CAP_MIN_PROGRESS_BYTES:
+                    self._size_cap_stalled = {
+                        "reason": "no_progress", "deleted_in_probe": int(step), "page_bytes_before": measured,
+                        "page_bytes_after": now_bytes, "cap_bytes": int(maximum_bytes)}
+                    logger.warning(event("size_cap_stalled", **self._size_cap_stalled))
+                    break
+                measured = now_bytes
+                if now_bytes <= maximum_bytes:
+                    break                    # target reached: trim no further than the cap
             if not deleted:
+                # Nothing ELIGIBLE is left (what remains is protected evidence, or the
+                # table is empty) while still above the cap: report it truthfully
+                # instead of claiming compliance or deleting protected evidence.
+                # Not while the graph slice is still reclaiming orphans: then the
+                # loop must come back (`more_work`) to finish that cleanup.
+                graph_progress = int(graph.get("edges_removed", 0) or 0) + int(graph.get("entities_removed", 0) or 0)
+                if (self._size_cap_stalled is None and not graph_progress
+                        and self.database_page_bytes() > maximum_bytes):
+                    protected = self.conn.execute(
+                        "SELECT COUNT(DISTINCT ref_id) FROM incident_refs WHERE ref_kind = 'evidence'"
+                    ).fetchone()[0]
+                    self._size_cap_stalled = {
+                        "reason": "no_eligible_telemetry", "deleted_in_probe": 0,
+                        "page_bytes_before": measured, "page_bytes_after": self.database_page_bytes(),
+                        "cap_bytes": int(maximum_bytes), "protected_evidence_refs": int(protected)}
+                    logger.warning(event("size_cap_stalled", **self._size_cap_stalled))
                 break
             removed += deleted
+            # Graph slices that referenced the deleted events are pruned BEFORE any
+            # stop decision: stopping must never leave orphaned evidence edges behind.
             self._prune_graph_slice()
             self._compact("TRUNCATE", vacuum=False)
+            if self._size_cap_stalled is not None:
+                break
             # Trả trang tự do về hệ điều hành nếu database này bật được
             # auto_vacuum (bản cài mới). Không bật thì đây là no-op, và trần
             # vẫn có tác dụng nhờ đo dung lượng logic.
@@ -2735,8 +3126,24 @@ class Store:
                 "Cắt bớt %d event cũ nhất để giữ database dưới %d byte", removed, maximum_bytes)
         return removed
 
+    def database_page_bytes(self) -> int:
+        """DATA-PAGE bytes: (page_count - freelist_count) × page_size. Task 081 (U5).
+
+        This is the size-cap ENFORCEMENT metric. It deliberately excludes the WAL:
+        deleting rows cannot shrink a WAL pinned by a reader (and every deletion adds
+        WAL frames), so a cap that counts the WAL deletes evidence for nothing. WAL
+        growth is a separate health signal (`storage_health`), never paid for with
+        telemetry."""
+        page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(self.conn.execute("PRAGMA page_count").fetchone()[0])
+        free = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        return max(0, page_count - free) * page_size
+
     def database_used_bytes(self) -> int:
-        """Dung lượng ĐANG DÙNG: trang đã cấp trừ trang tự do, cộng WAL.
+        """REPORTING ONLY since Task 081 (data pages + WAL). Never use it to enforce
+        the size cap - see `database_page_bytes`.
+
+        Dung lượng ĐANG DÙNG: trang đã cấp trừ trang tự do, cộng WAL.
 
         Đây mới là con số dùng để thi hành trần, không phải kích thước file.
         SQLite mặc định `auto_vacuum=NONE`: xoá dòng chỉ đưa trang vào danh
@@ -3218,19 +3625,64 @@ class Store:
         if not refs:
             return
         table, column = self._REF_SOURCES[kind]
+        # Task 081-R2 (P2-01): the existence check and the INSERT must be atomic at
+        # the SQLite boundary, not only under this connection's Python lock: another
+        # Store has its own connection and lock, and its size cap could delete and
+        # commit the event between a separate SELECT and INSERT. Each reference is
+        # therefore written by ONE conditional `INSERT ... SELECT ... WHERE EXISTS`,
+        # always inside a transaction holding the write reservation:
+        #   - no open transaction: `BEGIN IMMEDIATE` (bounded by busy_timeout), and
+        #     commit only after every reference validated;
+        #   - caller-owned transaction (open_or_update_incident has already written
+        #     the incident row): a SAVEPOINT, never a nested BEGIN and never a commit
+        #     of the caller's work. The INSERT takes the write lock itself; WAL refuses
+        #     a write from a stale snapshot (SQLITE_BUSY_SNAPSHOT) rather than act on it.
+        # Lock order is always Python lock -> SQLite reservation, as for every write.
+        with self.conn.locked():
+            owned = not self.conn.in_transaction
+            self.conn.execute("BEGIN IMMEDIATE" if owned else "SAVEPOINT link_incident_refs")
+            try:
+                self._link_incident_refs_locked(incident_id, kind, refs, ts, table, column)
+            except BaseException:
+                # SQLite may already have rolled the whole transaction back itself
+                # (e.g. SQLITE_FULL); then there is nothing left to undo here, and a
+                # second error must not hide the original one.
+                if self.conn.in_transaction:
+                    if owned:
+                        self.conn.execute("ROLLBACK")
+                    else:
+                        self.conn.execute("ROLLBACK TO link_incident_refs")
+                        self.conn.execute("RELEASE link_incident_refs")
+                raise
+            if owned:
+                self.conn.commit()
+            else:
+                self.conn.execute("RELEASE link_incident_refs")
+
+    def _link_incident_refs_locked(self, incident_id: str, kind: str, refs, ts: float,
+                                   table: str, column: str) -> None:
+        # `events.event_id` only has the partial index `WHERE event_id != ''`; the
+        # predicate is restated so SQLite can use it (see `existing_event_ids`).
+        nonempty = f" AND {column} != ''" if table == "events" else ""
         for raw in refs:
             ref = str(raw)
             if not ref:
                 raise ValueError(f"tham chiếu {kind} rỗng")
+            inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO incident_refs(incident_id,ref_kind,ref_id,ts) "
+                f"SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM {table} WHERE {column}=?{nonempty})",
+                (incident_id, kind, ref, ts, ref)).rowcount
+            if inserted == 1:
+                continue
+            # Zero rows: either the target is gone, or this exact reference already
+            # exists (INSERT OR IGNORE). Same transaction, same write reservation, so
+            # this answer cannot change underneath us. Only the second is success.
             exists = self.conn.execute(
-                f"SELECT 1 FROM {table} WHERE {column}=? LIMIT 1", (ref,)
+                f"SELECT 1 FROM {table} WHERE {column}=?{nonempty} LIMIT 1", (ref,)
             ).fetchone()
             if exists is None:
                 raise ValueError(
                     f"tham chiếu {kind} treo: {ref!r} không có trong {table}.{column}")
-            self.conn.execute(
-                "INSERT OR IGNORE INTO incident_refs(incident_id,ref_kind,ref_id,ts) "
-                "VALUES(?,?,?,?)", (incident_id, kind, ref, ts))
 
     # 'analyst_promoted': một người đã nâng mục vùng xám lên incident. Không
     # rule nào "tạo" ra nó; `rule_id` là rule của tín hiệu gốc.

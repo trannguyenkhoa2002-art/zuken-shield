@@ -41,8 +41,25 @@ def sanitize(value):
     return value
 
 
+def recorded_integrity(store) -> dict:
+    """The last RECORDED integrity verdict - the live database is never scanned (Task 081, U16).
+
+    A full `integrity_check` from diagnostics was one more unbounded live reader. The
+    agent records its verdict in `system_health.database_integrity`; without one the
+    state is UNVERIFIED (`integrity_ok` None), never assumed healthy."""
+    row = next((h for h in store.system_health() if h.get("metric") == "database_integrity"), None)
+    if row is None:
+        return {"integrity_ok": None, "integrity_state": "unverified",
+                "integrity_detail": "no recorded integrity verdict; the live database is not scanned",
+                "integrity_checked_ts": None}
+    state = str(row.get("state") or "")
+    return {"integrity_ok": True if state == "healthy" else (False if state == "failed" else None),
+            "integrity_state": {"healthy": "verified_ok", "failed": "corrupt"}.get(state, "unknown"),
+            "integrity_detail": row.get("detail") or "", "integrity_checked_ts": row.get("updated_ts")}
+
+
 def diagnostic_payload(store) -> dict:
-    integrity_ok, integrity_detail = store.check_integrity()
+    integrity = recorded_integrity(store)
     policy = RetentionPolicy.from_env()
     return sanitize({
         "schema_version": 1,
@@ -65,8 +82,7 @@ def diagnostic_payload(store) -> dict:
         ]),
         "collector_health": store.collector_health(),
         "system_health": store.system_health(),
-        "database": {**store.database_stats(), "integrity_ok": integrity_ok,
-                     "integrity_detail": integrity_detail},
+        "database": {**store.database_stats(), **integrity},
         "retention": policy.__dict__,
         "configuration": {
             "automatic_backup_enabled": store.get_baseline("automatic_backup_enabled") != "0",

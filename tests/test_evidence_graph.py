@@ -491,7 +491,9 @@ def test_the_cap_loop_prunes_the_graph_between_batches(store):
     """
     _fill(store, 300)
     before = store.graph.counts()["edges"]
-    store._enforce_size_cap(store.database_used_bytes() - 20_000, batch=25)
+    # Task 081 (U5): the cap is enforced on DATA PAGES (the WAL is excluded), so the
+    # target must be derived from the enforcement metric.
+    store._enforce_size_cap(store.database_page_bytes() - 20_000, batch=25)
     assert store.graph.counts()["edges"] < before
     assert store.graph.orphan_edges() == []
 
