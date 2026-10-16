@@ -170,8 +170,13 @@ class GrayZoneStore:
         return [entry for (entry_id,) in rows if (entry := self.get(entry_id)) is not None]
 
     def decide(self, entry_id: str, decision: str, *, principal: str, note: str = "",
-               incident_id: str = "") -> dict:
-        """Quyết định của NGƯỜI. Chỉ mục đang mở mới quyết định được, một lần."""
+               incident_id: str = "", commit: bool = True) -> dict:
+        """Quyết định của NGƯỜI. Chỉ mục đang mở mới quyết định được, một lần.
+
+        `commit=False` (Task 082-A): write inside the CALLER's open transaction
+        (`Store.atomic_write`), so promotion and its incident commit or roll back
+        together. Then exactly one row must change - a concurrent decision by another
+        connection (0 rows) is a refusal, not a silent success."""
         if decision not in DECISIONS:
             raise ValueError(f"decision must be one of {DECISIONS}")
         if not principal or not principal.startswith("uid="):
@@ -182,11 +187,15 @@ class GrayZoneStore:
         if entry["state"] != "open":
             raise ValueError(f"entry already {entry['state']}")
         state = "promoted" if decision == "promote" else "dismissed"
+        params = (state, principal, self._clock(), str(note)[:MAX_NOTE_CHARS], incident_id, entry_id)
+        sql = ("UPDATE gray_zone SET state=?, decided_by=?, decided_ts=?, note=?, incident_id=? "
+               "WHERE entry_id=? AND state='open'")
+        if not commit:
+            if self.conn.execute(sql, params).rowcount != 1:
+                raise ValueError("entry already decided")
+            return self.get(entry_id) or {}
         with self.conn:
-            self.conn.execute(
-                "UPDATE gray_zone SET state=?, decided_by=?, decided_ts=?, note=?, incident_id=? "
-                "WHERE entry_id=? AND state='open'",
-                (state, principal, self._clock(), str(note)[:MAX_NOTE_CHARS], incident_id, entry_id))
+            self.conn.execute(sql, params)
         return self.get(entry_id) or {}
 
     def prune(self, older_than_ts: float, limit: int = 5000) -> int:

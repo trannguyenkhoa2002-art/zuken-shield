@@ -22,6 +22,7 @@ import sqlite3
 import secrets
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,8 @@ def _log_slow_hold(snapshot: LockSnapshot) -> None:
 # Các trần dưới đây giữ một lượt ở mức dưới hai giây trên cùng database đó.
 SIZE_CAP_MAX_BATCHES = 1
 RETENTION_DELETE_LIMIT = 50_000
+# Task 082-A: retention deletes in short transactions (lock released between chunks).
+RETENTION_DELETE_CHUNK = 5_000
 GRAPH_PRUNE_MAX_EDGES = 20_000
 # Tỷ lệ cạnh mồ côi trong một lát dọn để size cap dọn graph THAY cho cắt event.
 GRAPH_FIRST_ORPHAN_RATIO = 0.5
@@ -129,6 +132,21 @@ class DatabaseUnavailableError(RuntimeError):
     def __init__(self, message: str, kind: str = sqlite_errors.UNAVAILABLE) -> None:
         super().__init__(message)
         self.kind = kind
+
+
+class IncidentLinkError(ValueError):
+    """A REQUIRED incident link was refused: its target does not exist (Task 082-A).
+
+    `kind` is `evidence` | `asset` | `alert`; `ref` is the refused reference. Raised
+    from inside the incident transaction, which is then rolled back as a whole, so a
+    refusal never leaves a partial incident behind. Expected under normal operation
+    (retention or the size cap removed the target between filtering and linking);
+    callers handle it per correlation, never by catching broad exceptions."""
+
+    def __init__(self, kind: str, ref: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.ref = ref
 
 
 class UnsafePathError(PermissionError):
@@ -2721,13 +2739,20 @@ class Store:
         }
 
     def add_audit_log(self, action_id: str, params: dict, result: str) -> None:
-        ts = time.time()
         with self.conn:
-            self.conn.execute(
-                "INSERT INTO audit_log (ts, action_id, params, result) VALUES (?, ?, ?, ?)",
-                (ts, action_id, json.dumps(params, sort_keys=True), result),
-            )
-            self._append_forensic_record(ts, "audit", {"action_id": action_id, "params": params, "result": result})
+            self._insert_audit_log(action_id, params, result)
+
+    def _insert_audit_log(self, action_id: str, params: dict, result: str) -> None:
+        """The audit row and its ledger entry, in the CALLER's transaction (Task
+        082-A-R2): never commits, so it can be part of the very write it audits; the
+        caller's commit makes both durable (`durable_commit`) or its rollback removes
+        both. Must run under the connection lock inside an open transaction."""
+        ts = time.time()
+        self.conn.execute(
+            "INSERT INTO audit_log (ts, action_id, params, result) VALUES (?, ?, ?, ?)",
+            (ts, action_id, json.dumps(params, sort_keys=True), result),
+        )
+        self._append_forensic_record(ts, "audit", {"action_id": action_id, "params": params, "result": result})
 
     def add_audit_log_within(self, timeout_s: float, action_id: str, params: dict, result: str,
                              *, on_locked=None) -> None:
@@ -2846,28 +2871,75 @@ class Store:
         cái bẫy, vì người đọc tin rằng đã có ai đó lo phần này.
         """
         now_ts = time.time()
+        event_cutoff = now_ts - event_days * 86400
+        alert_cutoff = now_ts - alert_days * 86400
+        # Task 082-A: linkage that cannot be verified fails CLOSED. A reference kind
+        # outside the closed set `_REF_SOURCES` could point at anything, so nothing a
+        # reference might protect is deleted automatically; a contributing-alert row
+        # with `alert_id = 0` cannot say WHICH alert it means, so alert retention
+        # pauses. Re-checked inside EVERY deleting transaction below.
+        unverifiable: dict[str, int] = {}
+        # `LIMIT` trên câu xoá theo hạn lưu trữ: một database bỏ quên nhiều
+        # ngày có thể có hàng triệu dòng quá hạn, và xoá tất cả trong MỘT
+        # câu giữ khoá đúng bằng thời gian đó. Phần còn lại đi tiếp ở lượt
+        # sau — `more_work` dưới đây nói cho vòng bảo trì biết là còn.
+        #
+        # Task 082-A (R-B1/R-B2): a referenced event / alert is retained security
+        # evidence, never expired telemetry. The exclusion is in the SAME single
+        # DELETE statement (SQLite takes the write lock before the subquery reads the
+        # newest snapshot), so there is no read-then-delete window and a reference
+        # committed by any connection is honoured; new references are validated
+        # under a write reservation and refused when the row is already gone.
+        # At most RETENTION_DELETE_LIMIT rows per table per pass, in chunks of
+        # RETENTION_DELETE_CHUNK, each its own short transaction, releasing the
+        # connection lock between chunks (as the Task 081 size cap does).
+        retention_sql = {
+            "events": ("DELETE FROM events WHERE id IN (SELECT e.id FROM events e WHERE e.ts < ? "
+                       "AND NOT EXISTS (SELECT 1 FROM incident_refs r WHERE r.ref_kind = 'evidence' "
+                       "AND r.ref_id = e.event_id) ORDER BY e.ts LIMIT ?)", event_cutoff),
+            "alerts": ("DELETE FROM alerts WHERE id IN (SELECT a.id FROM alerts a WHERE a.ts < ? "
+                       "AND NOT EXISTS (SELECT 1 FROM incident_alerts ia WHERE ia.alert_id = a.id) "
+                       "ORDER BY a.ts LIMIT ?)", alert_cutoff),
+        }
+        deleted = {"events": 0, "alerts": 0}
+        for table, (sql, cutoff) in retention_sql.items():
+            while deleted[table] < RETENTION_DELETE_LIMIT:
+                want = min(RETENTION_DELETE_CHUNK, RETENTION_DELETE_LIMIT - deleted[table])
+                with self.conn:
+                    found = self._retention_unverifiable_linkage()
+                    unverifiable.update(found)
+                    blocked = ("unknown_ref_kinds" in found) if table == "events" else bool(found)
+                    step = 0 if blocked else int(self.conn.execute(sql, (cutoff, want)).rowcount or 0)
+                deleted[table] += step
+                if step < want:
+                    break
+        events, alerts = deleted["events"], deleted["alerts"]
         with self.conn:
-            # `LIMIT` trên câu xoá theo hạn lưu trữ: một database bỏ quên nhiều
-            # ngày có thể có hàng triệu dòng quá hạn, và xoá tất cả trong MỘT
-            # câu giữ khoá đúng bằng thời gian đó. Phần còn lại đi tiếp ở lượt
-            # sau — `more_work` dưới đây nói cho vòng bảo trì biết là còn.
-            events = self.conn.execute(
-                "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ts < ? "
-                "ORDER BY ts LIMIT ?)",
-                (now_ts - event_days * 86400, RETENTION_DELETE_LIMIT)).rowcount
-            alerts = self.conn.execute(
-                "DELETE FROM alerts WHERE id IN (SELECT id FROM alerts WHERE ts < ? "
-                "ORDER BY ts LIMIT ?)",
-                (now_ts - alert_days * 86400, RETENTION_DELETE_LIMIT)).rowcount
+            unverifiable.update(self._retention_unverifiable_linkage())
             snapshots = self.conn.execute(
                 "DELETE FROM audit_snapshots WHERE ts < ?", (now_ts - snapshot_days * 86400,)
             ).rowcount
             intel = self.conn.execute("DELETE FROM threat_intel_cache WHERE expires_ts <= ?", (now_ts,)).rowcount
+            # Expired but kept because referenced: the protected backlog (bounded by
+            # the number of references, not by the size of `events`/`alerts`).
+            events_protected = int(self.conn.execute(
+                "SELECT COUNT(DISTINCT e.id) FROM incident_refs r JOIN events e "
+                "ON e.event_id = r.ref_id AND e.event_id != '' "
+                "WHERE r.ref_kind = 'evidence' AND e.ts < ?", (event_cutoff,)).fetchone()[0])
+            alerts_protected = int(self.conn.execute(
+                "SELECT COUNT(DISTINCT a.id) FROM incident_alerts ia JOIN alerts a ON a.id = ia.alert_id "
+                "WHERE ia.alert_id > 0 AND a.ts < ?", (alert_cutoff,)).fetchone()[0])
         self._compact("PASSIVE", vacuum=False)
         trimmed = 0
         self._size_cap_graph_pruned: dict = {}
         self._size_cap_stalled = None
-        if database_max_bytes > 0:
+        if database_max_bytes > 0 and "unknown_ref_kinds" in unverifiable:
+            # The size cap would trim events an unknown reference kind may protect.
+            self._size_cap_stalled = {
+                "reason": "protection_unverifiable", "unverifiable": sorted(unverifiable),
+                "page_bytes_after": self.database_page_bytes(), "cap_bytes": int(database_max_bytes)}
+            logger.warning(event("size_cap_stalled", **self._size_cap_stalled))
+        elif database_max_bytes > 0:
             trimmed = self._enforce_size_cap(int(database_max_bytes))
             events += trimmed
         # Dọn graph SAU khi đã cắt event. Thứ tự này bắt buộc: `prune` xác định
@@ -2881,7 +2953,8 @@ class Store:
         # `database_used_bytes() > cap` sau khi cắt: `_enforce_size_cap` đã
         # chọn dọn graph thay vì xoá event, và vẫn còn phải dọn tiếp.
         over_cap = database_max_bytes > 0 and self.database_page_bytes() > int(database_max_bytes)
-        if events or trimmed or over_cap:
+        # Unknown reference kinds may also name graph entities: no graph deletion then.
+        if "unknown_ref_kinds" not in unverifiable and (events or trimmed or over_cap):
             graph_pruned = self._prune_graph_slice(
                 older_than_ts=now_ts - alert_days * 86400)
         # Vết model và hồ sơ điều tra có hạn RIÊNG (mục 7): vết nhiều và nhanh
@@ -2907,9 +2980,19 @@ class Store:
             or (database_max_bytes > 0 and stalled is None
                 and self.database_page_bytes() > int(database_max_bytes))
         )
+        if unverifiable:
+            retention_status = "protection_unverifiable"
+        elif events_protected or alerts_protected:
+            retention_status = "protected_backlog"
+        else:
+            retention_status = "ok"
         return {
             "events_deleted": events, "alerts_deleted": alerts,
             "snapshots_deleted": snapshots, "intel_deleted": intel,
+            "events_retention_protected": events_protected,
+            "alerts_retention_protected": alerts_protected,
+            "retention_status": retention_status,
+            "retention_unverifiable": unverifiable,
             "events_trimmed_for_size": trimmed,
             "size_cap_stalled": stalled is not None,
             "size_cap_stall_detail": stalled,
@@ -2925,6 +3008,25 @@ class Store:
             "investigations_deleted": ai_pruned["investigations_removed"],
             "more_work": more_work,
         }
+
+    def _retention_unverifiable_linkage(self) -> dict[str, int]:
+        """Linkage automatic retention cannot verify (Task 082-A, DEC-4). Empty = verifiable.
+
+        `unknown_ref_kinds`: `incident_refs` rows whose kind is not in `_REF_SOURCES`.
+        `zero_alert_ids`: `incident_alerts` rows with no persisted alert id - no
+        heuristic re-linking by rule or timestamp is attempted."""
+        known = tuple(self._REF_SOURCES)
+        marks = ",".join("?" * len(known))
+        found: dict[str, int] = {}
+        unknown = int(self.conn.execute(
+            f"SELECT COUNT(*) FROM incident_refs WHERE ref_kind NOT IN ({marks})", known).fetchone()[0])
+        if unknown:
+            found["unknown_ref_kinds"] = unknown
+        zero = int(self.conn.execute(
+            "SELECT COUNT(*) FROM incident_alerts WHERE alert_id <= 0").fetchone()[0])
+        if zero:
+            found["zero_alert_ids"] = zero
+        return found
 
     def _prune_graph_slice(self, older_than_ts: float = 0.0,
                            max_edges: int = GRAPH_PRUNE_MAX_EDGES) -> dict:
@@ -3393,28 +3495,144 @@ class Store:
         stored = self.graph_key_formats()
         changed: list[dict] = []
         for entity_type, version in sorted(formats.items()):
-            known = stored.get(entity_type)
-            if known == int(version):
+            if stored.get(entity_type) == int(version):
                 continue
-            if known is None and int(version) <= 1:
-                with self.conn:
-                    self.conn.execute(
-                        "INSERT OR REPLACE INTO baseline(key,value,set_ts) VALUES(?,?,?)",
-                        (self._GRAPH_FORMAT_KEY + entity_type, str(int(version)), time.time()))
-                continue
-            result = EvidenceGraph(self.conn).drop_entities_of_type(entity_type)
-            with self.conn:
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO baseline(key,value,set_ts) VALUES(?,?,?)",
-                    (self._GRAPH_FORMAT_KEY + entity_type, str(int(version)), time.time()))
+            record = self._reconcile_graph_key_format(EvidenceGraph, entity_type, int(version))
+            if record is not None:
+                changed.append(record)
+        return changed
+
+    def _reconcile_graph_key_format(self, graph_cls, entity_type: str, version: int) -> dict | None:
+        """One entity type, in ONE atomic write (Tasks 082-A-R1/R2). Returns the audited
+        rebuild record, or None when nothing destructive was needed.
+
+        Write reservation first (`atomic_write`); the recorded version is re-read
+        INSIDE it, so a reconciliation another Store committed meanwhile is seen and
+        not repeated. Entities referenced as incident assets are kept (see
+        `drop_entities_of_type`), and - R2 - so are their relationship rows and the
+        endpoints those rows need, unchanged. They still carry the OLD key format, so
+        the rebuild is reported as deferred, never as complete. The version is recorded
+        anyway (re-running would only drop the rebuilt current-format nodes again) and
+        the retained ids are remembered for reporting.
+
+        R2: the required audit record (`audit_log` + ledger entry) is written INSIDE
+        the same transaction (`_insert_audit_log`, no commit of its own): graph changes,
+        version, deferred record and audit commit together or not at all. Any failure,
+        an audit failure included, leaves no version behind and the next start retries.
+        A caller-owned transaction is neither committed nor rolled back (SAVEPOINT)."""
+        with self.atomic_write("graph_key_format"):
+            row = self.conn.execute("SELECT value FROM baseline WHERE key=?",
+                                    (self._GRAPH_FORMAT_KEY + entity_type,)).fetchone()
+            try:
+                known = int(row[0]) if row else None
+            except (TypeError, ValueError):
+                known = None
+            if known == version:
+                return None
+            self.conn.execute(
+                "INSERT OR REPLACE INTO baseline(key,value,set_ts) VALUES(?,?,?)",
+                (self._GRAPH_FORMAT_KEY + entity_type, str(version), time.time()))
+            if known is None and version <= 1:
+                return None             # format never changed: existing data is current
+            result = graph_cls(self.conn).drop_entities_of_type(entity_type, commit=False)
+            pending = self._record_graph_format_deferred(
+                entity_type, result.pop("protected_ids"), known or 0, version,
+                endpoint_ids=result.pop("endpoint_ids"))
             record = {"entity_type": entity_type, "old_format": known or 0,
-                      "new_format": int(version), **result}
-            self.add_audit_log(
+                      "new_format": version, **result,
+                      "status": "deferred_protected" if pending else "complete",
+                      "entities_pending": pending}
+            self._insert_audit_log(
                 "graph_key_format_rebuild", record,
                 f"định dạng khoá {entity_type} đổi {known or 0} -> {version}; "
-                f"xoá {result['entities_removed']} thực thể, {result['edges_removed']} cạnh")
-            changed.append(record)
-        return changed
+                f"xoá {result['entities_removed']} thực thể, {result['edges_removed']} cạnh; "
+                f"giữ {result['entities_protected']} thực thể là bằng chứng incident, "
+                f"{result['entities_endpoint_retained']} thực thể đầu mút và "
+                f"{result['edges_retained']} cạnh của chúng (định dạng cũ, nguyên vẹn)")
+        return record
+
+    _GRAPH_FORMAT_DEFERRED_KEY = "graph_key_format_deferred:"
+
+    def _record_graph_format_deferred(self, entity_type: str, protected_ids: list[str],
+                                      old_format: int, new_format: int, *,
+                                      endpoint_ids: list[str] | tuple = ()) -> int:
+        """Remember entities left at an old key format (inside the caller's
+        transaction): incident assets, plus (Task 082-A-R2) entities kept only as
+        endpoints of an asset's retained edges (`endpoint_ids`). Merges with earlier
+        deferred ids still present; clears the record when none remain. Returns the
+        number still pending.
+
+        `origin_formats` (Task 082-A-R2, Codex P3) maps each id to the format it was
+        retained FROM, set once and never overwritten by a later bump (0 = unknown /
+        unrecorded). `old_format` / `new_format` describe the latest reconciliation."""
+        key = self._GRAPH_FORMAT_DEFERRED_KEY + entity_type
+        row = self.conn.execute("SELECT value FROM baseline WHERE key=?", (key,)).fetchone()
+        earlier: list[str] = []
+        earlier_endpoints: set[str] = set()
+        origins: dict[str, int] = {}
+        if row:
+            try:
+                data = json.loads(row[0])
+                earlier = [str(x) for x in data.get("entity_ids", [])]
+                earlier_endpoints = {str(x) for x in data.get("endpoint_ids", [])}
+                recorded = data.get("origin_formats")
+                if isinstance(recorded, dict):
+                    origins = {str(k): int(v) for k, v in recorded.items()}
+                else:                       # an R1 record: one format for all its ids
+                    origins = {x: int(data.get("old_format") or 0) for x in earlier}
+            except (TypeError, ValueError, AttributeError):
+                earlier, earlier_endpoints, origins = [], set(), {}
+        assets = {str(x) for x in protected_ids}
+        endpoints = {str(x) for x in endpoint_ids} | (earlier_endpoints - assets)
+        candidates = sorted(set(earlier) | assets | endpoints)
+        pending = [entity_id for entity_id in candidates if self.conn.execute(
+            "SELECT 1 FROM graph_entities WHERE entity_id=?", (entity_id,)).fetchone() is not None]
+        if not pending:
+            self.conn.execute("DELETE FROM baseline WHERE key=?", (key,))
+            return 0
+        self.conn.execute(
+            "INSERT OR REPLACE INTO baseline(key,value,set_ts) VALUES(?,?,?)",
+            (key, json.dumps({"entity_ids": pending,
+                              "endpoint_ids": [x for x in pending if x in endpoints],
+                              "origin_formats": {x: origins.get(x, int(old_format)) for x in pending},
+                              "old_format": old_format, "new_format": new_format}), time.time()))
+        return len(pending)
+
+    def graph_key_format_deferred(self) -> dict[str, dict]:
+        """Per entity type: incident-protected entities still at an old key format.
+
+        Counts are re-checked against `graph_entities` on every call, so the report
+        stays truthful after later changes. Empty dict = every type fully rebuilt."""
+        out: dict[str, dict] = {}
+        for key, value in self.conn.execute(
+                "SELECT key, value FROM baseline WHERE key LIKE ?",
+                (self._GRAPH_FORMAT_DEFERRED_KEY + "%",)).fetchall():
+            try:
+                data = json.loads(value)
+                ids = [str(x) for x in data.get("entity_ids", [])]
+            except (TypeError, ValueError, AttributeError):
+                out[key[len(self._GRAPH_FORMAT_DEFERRED_KEY):]] = {"pending": -1, "error": "unreadable record"}
+                continue
+            present = [entity_id for entity_id in ids if self.conn.execute(
+                "SELECT 1 FROM graph_entities WHERE entity_id=?", (entity_id,)).fetchone() is not None]
+            if present:
+                endpoints = {str(x) for x in data.get("endpoint_ids", [])}
+                origins = data.get("origin_formats")
+                if not isinstance(origins, dict):
+                    origins = {x: data.get("old_format") for x in ids}
+                # Task 082-A-R2: retained relationship rows, counted live (indexed).
+                edges: set[str] = set()
+                for entity_id in present:
+                    edges.update(row[0] for row in self.conn.execute(
+                        "SELECT edge_id FROM graph_edges WHERE src_id=? UNION "
+                        "SELECT edge_id FROM graph_edges WHERE dst_id=?", (entity_id, entity_id)).fetchall())
+                out[key[len(self._GRAPH_FORMAT_DEFERRED_KEY):]] = {
+                    "pending": len(present), "entity_ids": present,
+                    "endpoint_ids": [x for x in present if x in endpoints],
+                    "edges_retained": len(edges),
+                    "origin_formats": {x: origins.get(x) for x in present},
+                    "old_format": data.get("old_format"), "new_format": data.get("new_format")}
+        return out
 
     def observe_behavior(self, key: str, kind: str, learning_days: int = 7) -> tuple[int, bool]:
         ts = time.time()
@@ -3545,6 +3763,37 @@ class Store:
         rows = self.conn.execute("SELECT endpoint_id,display_name,certificate_fingerprint,role,enrolled_ts,last_seen,status FROM fleet_endpoints ORDER BY display_name").fetchall()
         return [{"endpoint_id": row[0], "display_name": row[1], "certificate_fingerprint": row[2], "role": row[3], "enrolled_ts": row[4], "last_seen": row[5], "status": row[6]} for row in rows]
 
+    @contextmanager
+    def atomic_write(self, name: str):
+        """One atomic write scope on the shared connection (Task 082-A).
+
+        Holds the connection lock for the whole scope. With no open transaction it
+        takes the SQLite write reservation first (`BEGIN IMMEDIATE`, bounded by
+        busy_timeout) and commits only at the end; inside a caller-owned transaction
+        it uses `SAVEPOINT <name>` and never commits or rolls back the caller's work.
+        On any exception only this scope is undone - and only if SQLite has not
+        already aborted the transaction itself - then the original error is raised.
+        Contents must be SQL only: no file I/O, IPC or long computation inside."""
+        if not re.fullmatch(r"[a-z_]{1,48}", name):
+            raise ValueError(f"invalid savepoint name {name!r}")
+        with self.conn.locked():
+            owned = not self.conn.in_transaction
+            self.conn.execute("BEGIN IMMEDIATE" if owned else f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                if self.conn.in_transaction:
+                    if owned:
+                        self.conn.execute("ROLLBACK")
+                    else:
+                        self.conn.execute(f"ROLLBACK TO {name}")
+                        self.conn.execute(f"RELEASE {name}")
+                raise
+            if owned:
+                self.conn.commit()
+            else:
+                self.conn.execute(f"RELEASE {name}")
+
     def open_or_update_incident(
         self, *, correlation_id: str, subject: str, title: str, severity: str,
         risk_score: int = 0, evidence_strength: float = 0.5,
@@ -3552,6 +3801,7 @@ class Store:
         recommended_action: str = "", contributing: list[dict] | None = None,
         reason: dict | None = None,
         evidence_refs: list | tuple = (), asset_refs: list | tuple = (),
+        require_alert_ids: bool = False,
     ) -> dict:
         """Mở incident mới, hoặc gộp vào incident đang mở của cùng sự việc.
 
@@ -3559,14 +3809,40 @@ class Store:
         tấn công nhắm cùng một đối tượng là MỘT sự việc, dù nó kéo dài cả
         buổi. Đóng rồi mà tái diễn thì mở incident mới — để dòng thời gian
         không bị nhập nhèm giữa hai đợt tấn công khác nhau.
+
+        Task 082-A: the whole mutation - merge decision, incident row, contributing
+        alert links, correlation reason, evidence and asset references - is ONE
+        atomic write (`atomic_write`). A refused link (`IncidentLinkError`) or any
+        other failure leaves nothing behind on any connection, before or after a
+        later unrelated commit; a caller-owned transaction is neither committed nor
+        rolled back. `require_alert_ids=True` (the agent) refuses a contributing
+        alert without a persisted `alerts.id`; otherwise such an item is recorded as
+        an explicitly UNLINKED row (`alert_id = 0`), which retention treats as
+        unverifiable linkage and never as healthy.
         """
+        contributing = contributing or []
+        with self.atomic_write("incident_mutation"):
+            return self._open_or_update_incident_locked(
+                correlation_id=correlation_id, subject=subject, title=title, severity=severity,
+                risk_score=risk_score, evidence_strength=evidence_strength,
+                mitre_techniques=mitre_techniques, recommended_action=recommended_action,
+                contributing=contributing, reason=reason, evidence_refs=evidence_refs,
+                asset_refs=asset_refs, require_alert_ids=require_alert_ids)
+
+    def _open_or_update_incident_locked(
+        self, *, correlation_id: str, subject: str, title: str, severity: str,
+        risk_score: int, evidence_strength: float, mitre_techniques: list | None,
+        recommended_action: str, contributing: list[dict], reason: dict | None,
+        evidence_refs, asset_refs, require_alert_ids: bool,
+    ) -> dict:
         ts = time.time()
+        # Inside the write reservation: the merge decision and the write see the same,
+        # newest snapshot, so two Stores cannot both decide "new" (UNIQUE failure).
         row = self.conn.execute(
             "SELECT incident_id, alert_count, risk_score, confidence, first_seen "
             "FROM incidents WHERE correlation_id=? AND subject=? AND state='open'",
             (correlation_id, subject),
         ).fetchone()
-        contributing = contributing or []
 
         if row:
             incident_id, alert_count, old_score, old_confidence, first_seen = row
@@ -3594,14 +3870,7 @@ class Store:
                  recommended_action, len(contributing), ts, ts),
             )
         for item in contributing:
-            self.conn.execute(
-                "INSERT OR IGNORE INTO incident_alerts"
-                "(incident_id,rule_id,alert_ts,severity,detail,alert_id) "
-                "VALUES(?,?,?,?,?,?)",
-                (incident_id, str(item.get("rule_id", "")), float(item.get("ts", ts)),
-                 str(item.get("severity", "info")), str(item.get("detail", ""))[:500],
-                 int(item.get("alert_id", 0) or 0)),
-            )
+            self._link_incident_alert(incident_id, item, ts, require_alert_ids)
         if reason is not None:
             self._record_correlation_reason(incident_id, reason, ts)
         # Tham chiếu treo bị TỪ CHỐI, không lưu im lặng. Một incident trỏ tới
@@ -3609,8 +3878,46 @@ class Store:
         # nào: cái sau nhìn ra được là thiếu, cái trước trông như đầy đủ.
         self._link_incident_refs(incident_id, "evidence", evidence_refs, ts)
         self._link_incident_refs(incident_id, "asset", asset_refs, ts)
-        self.conn.commit()
         return {"incident_id": incident_id, "first_seen": first_seen, "last_seen": ts}
+
+    def _link_incident_alert(self, incident_id: str, item: dict, ts: float,
+                             require_alert_ids: bool) -> None:
+        """One contributing-alert row (Task 082-A, R-A3).
+
+        A positive `alert_id` must name an existing `alerts.id`: validated and inserted
+        by ONE conditional INSERT under the incident transaction's write reservation,
+        so a concurrent retention DELETE on another connection either commits first
+        (-> refusal here) or waits and then sees this row (-> alert kept). Zero rows
+        is never success: either the exact row already exists (idempotent) or the
+        alert is gone (`IncidentLinkError`). `alert_id` 0 means "not linked"."""
+        rule_id = str(item.get("rule_id", ""))
+        alert_ts = float(item.get("ts", ts))
+        severity = str(item.get("severity", "info"))
+        detail = str(item.get("detail", ""))[:500]
+        try:
+            alert_id = int(item.get("alert_id", 0) or 0)
+        except (TypeError, ValueError):
+            alert_id = -1
+        if alert_id < 0 or (alert_id == 0 and require_alert_ids):
+            raise IncidentLinkError(
+                "alert", str(item.get("alert_id", "")),
+                f"tham chiếu alert không hợp lệ: {item.get('alert_id')!r} (cần alerts.id đã lưu)")
+        if alert_id == 0:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO incident_alerts"
+                "(incident_id,rule_id,alert_ts,severity,detail,alert_id) VALUES(?,?,?,?,?,0)",
+                (incident_id, rule_id, alert_ts, severity, detail))
+            return
+        inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO incident_alerts"
+            "(incident_id,rule_id,alert_ts,severity,detail,alert_id) "
+            "SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM alerts WHERE id=?)",
+            (incident_id, rule_id, alert_ts, severity, detail, alert_id, alert_id)).rowcount
+        if inserted == 1:
+            return
+        if self.conn.execute("SELECT 1 FROM alerts WHERE id=?", (alert_id,)).fetchone() is None:
+            raise IncidentLinkError(
+                "alert", str(alert_id), f"tham chiếu alert treo: {alert_id} không có trong alerts.id")
 
     # Bảng gốc cho từng loại tham chiếu. Không có bảng nào ở đây do Phase 1
     # tạo ra — đó là điều kiện: tái dùng khoá chính đã có, không mở namespace
@@ -3681,8 +3988,8 @@ class Store:
                 f"SELECT 1 FROM {table} WHERE {column}=?{nonempty} LIMIT 1", (ref,)
             ).fetchone()
             if exists is None:
-                raise ValueError(
-                    f"tham chiếu {kind} treo: {ref!r} không có trong {table}.{column}")
+                raise IncidentLinkError(
+                    kind, ref, f"tham chiếu {kind} treo: {ref!r} không có trong {table}.{column}")
 
     # 'analyst_promoted': một người đã nâng mục vùng xám lên incident. Không
     # rule nào "tạo" ra nó; `rule_id` là rule của tín hiệu gốc.

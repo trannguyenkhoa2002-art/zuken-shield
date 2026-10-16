@@ -65,8 +65,8 @@ from shield.ai.audit import InvestigationAudit
 from shield.response.jobs import ResponseJobStore, TransitionError
 from shield.agent.log_export import ExportConfig, LogExporter
 from shield.agent.problems import ProblemReporter, detect_problems, problem_to_alert, resolved_message
-from shield.agent.store import (DatabaseUnavailableError, GraphIngestError, PublicationIndeterminateError,
-                                Store, StoreLockTimeout, default_db_path)
+from shield.agent.store import (DatabaseUnavailableError, GraphIngestError, IncidentLinkError,
+                                PublicationIndeterminateError, Store, StoreLockTimeout, default_db_path)
 from shield.agent import storage_health
 from shield.agent.storage_health import PersistenceGovernor, StorageMonitor
 from shield.common import sqlite_errors
@@ -519,26 +519,48 @@ async def _alert_consumer_loop(alert_bus: Bus, store: Store, ipc: IpcServer,
             #
             # Đặt SAU bộ lọc suppression là có chủ ý: alert đã bị người dùng
             # tắt tiếng không được âm thầm quay lại dưới dạng incident.
-            for correlation in correlations.correlate(alert):
-                incident = store.open_or_update_incident(
-                    correlation_id=correlation.rule.id, subject=alert.subject,
-                    title=correlation.rule.title, severity=correlation.rule.severity,
-                    risk_score=assessment.score,
-                    evidence_strength=assessment.evidence_strength,
-                    mitre_techniques=list(correlation.rule.mitre_techniques),
-                    recommended_action=correlation.rule.recommended_action,
-                    contributing=correlation.contributing,
-                    reason=correlation.reason,
-                    # Bằng chứng: `events.event_id` của các alert đóng góp, đã
-                    # lọc qua bảng `events`. Không suy đoán id nào — alert nào
-                    # không mang được event_id thì không đóng góp tham chiếu.
-                    evidence_refs=store.existing_event_ids(
-                        item.get("event_id", "") for item in correlation.contributing),
-                    # Tài sản: tra thẳng `graph_entities.canonical_key`. Nếu
-                    # đồ thị chưa biết subject này thì danh sách rỗng — không
-                    # bịa ra một thực thể để incident trông đầy đủ hơn.
-                    asset_refs=store.entity_ids_for_key(alert.subject),
-                )
+            #
+            # Task 082-A (R-A3): correlate the PERSISTED alert (`stored`, carrying
+            # `alerts.id`; for a dedupe merge, the id of the existing row), never the
+            # pre-insert object whose `alert_id` is 0.
+            for correlation in correlations.correlate(stored):
+                try:
+                    incident = store.open_or_update_incident(
+                        correlation_id=correlation.rule.id, subject=alert.subject,
+                        title=correlation.rule.title, severity=correlation.rule.severity,
+                        risk_score=assessment.score,
+                        evidence_strength=assessment.evidence_strength,
+                        mitre_techniques=list(correlation.rule.mitre_techniques),
+                        recommended_action=correlation.rule.recommended_action,
+                        contributing=correlation.contributing,
+                        reason=correlation.reason,
+                        # Bằng chứng: `events.event_id` của các alert đóng góp, đã
+                        # lọc qua bảng `events`. Không suy đoán id nào — alert nào
+                        # không mang được event_id thì không đóng góp tham chiếu.
+                        evidence_refs=store.existing_event_ids(
+                            item.get("event_id", "") for item in correlation.contributing),
+                        # Tài sản: tra thẳng `graph_entities.canonical_key`. Nếu
+                        # đồ thị chưa biết subject này thì danh sách rỗng — không
+                        # bịa ra một thực thể để incident trông đầy đủ hơn.
+                        asset_refs=store.entity_ids_for_key(alert.subject),
+                        require_alert_ids=True,
+                    )
+                except IncidentLinkError as exc:
+                    # Task 082-A (R-A2): an expected refusal - retention or the size cap
+                    # removed a target between filtering and linking. The incident was
+                    # rolled back as a whole and does not exist; the alert itself is
+                    # already persisted. Record it truthfully and go on with the next
+                    # correlation. Unexpected errors still escalate (no broad except).
+                    refusals = current["incident_refusals"] = current.get("incident_refusals", 0) + 1
+                    logger.warning(event(
+                        "incident_refused", correlation=correlation.rule.id, subject=alert.subject,
+                        alert_id=stored.alert_id or None, ref_kind=exc.kind, ref=exc.ref[:200],
+                        reason=str(exc)[:300], refusals=refusals))
+                    _best_effort("incident_linking_health", store.set_system_health, "incident_linking",
+                                 refusals, "count", "degraded",
+                                 json.dumps({"last_correlation": correlation.rule.id, "last_ref_kind": exc.kind,
+                                             "last_ref": exc.ref[:200], "ts": time.time()}))
+                    continue
                 logger.warning("Incident %s: %s (%s)", incident["incident_id"][:8],
                                correlation.rule.title, alert.subject)
                 await alert_bus.publish(correlation.alert)
@@ -896,6 +918,11 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                     stall_text = ("The data pages are above the size cap, but no eligible ordinary "
                                   "telemetry is left to trim. Incident evidence is never deleted to "
                                   "meet the cap. ")
+                elif stall.get("reason") == "protection_unverifiable":
+                    # Task 082-A: an unknown incident-reference kind may protect any event.
+                    stall_title = "Database size cap not enforced: evidence protection unverifiable"
+                    stall_text = ("Incident references of an unknown kind exist, so Shield cannot prove "
+                                  "which events they protect. Nothing was trimmed this pass. ")
                 else:
                     stall_title = "Database size cap stopped: deletion was not reclaiming space"
                     stall_text = ("The size cap deleted one probe batch of ordinary telemetry but the "
@@ -905,6 +932,25 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                     now(), "SHIELD_STORAGE_SIZE_CAP_STALLED", "warning", stall_title,
                     stall_text + f"Detail: {json.dumps(stall, default=str)}",
                     str(store.path), evidence={"observed": True, **(result.get("size_cap_stall_detail") or {})},
+                    playbook=["snapshot_state"]))
+            # Task 082-A: day retention never deletes referenced evidence. Report the
+            # protected backlog, and fail closed - loudly - on unverifiable linkage.
+            retention_status = result.get("retention_status", "ok")
+            _best_effort("retention_health", store.set_system_health, "retention",
+                         result.get("events_retention_protected", 0) + result.get("alerts_retention_protected", 0),
+                         "rows_protected",
+                         "degraded" if retention_status == "protection_unverifiable" else "healthy",
+                         json.dumps({k: result.get(k) for k in (
+                             "retention_status", "retention_unverifiable", "events_retention_protected",
+                             "alerts_retention_protected", "events_deleted", "alerts_deleted")}, default=str))
+            if retention_status == "protection_unverifiable":
+                await alert_bus.publish(Alert(
+                    now(), "SHIELD_STORAGE_RETENTION_PROTECTION_UNVERIFIABLE", "warning",
+                    "Retention paused: incident evidence protection cannot be verified",
+                    "Incident links that Shield cannot resolve exist "
+                    f"({json.dumps(result.get('retention_unverifiable'), default=str)}). Automatic deletion of "
+                    "the data they might protect is paused until this is resolved.",
+                    str(store.path), evidence={"observed": True, **(result.get("retention_unverifiable") or {})},
                     playbook=["snapshot_state"]))
             # Task 081 (P-09): the daily live integrity read and the daily backup are
             # the remaining LONG readers. At WAL warning or above (or WAL unknown)
@@ -2344,6 +2390,54 @@ async def settle_query_service(query_service: InvestigationQueryService) -> Shut
     return report
 
 
+async def gray_zone_decide_command(*, store: Store, ipc, client_id, msg: dict, principal: str) -> None:
+    """IPC `gray_zone_decide` (Task 082-A): promotion is ONE atomic write.
+
+    `GrayZoneStore(store.conn)` and the incident tables share the agent's single
+    SQLite connection and database file - one transaction domain - so creating the
+    incident and marking the entry promoted commit together or not at all
+    (`Store.atomic_write`; the incident takes its nested SAVEPOINT path). A failed
+    decision leaves no orphan incident; a concurrent decision is refused.
+    `principal` comes from SO_PEERCRED of the IPC connection (unchanged)."""
+    cmd = "gray_zone_decide"
+    gray_store = gray_zone.GrayZoneStore(store.conn)
+    entry_id = str(msg.get("entry_id", ""))
+    decision = str(msg.get("decision", ""))
+    note = str(msg.get("note", ""))
+    try:
+        with store.atomic_write("gray_zone_decision"):
+            entry = gray_store.get(entry_id)
+            if entry is None:
+                raise ValueError("gray-zone entry not found")
+            incident_id = ""
+            if decision == "promote" and entry["state"] == "open":
+                incident = store.open_or_update_incident(
+                    correlation_id=f"ANALYST_PROMOTED:{entry['rule_id']}",
+                    subject=entry["subject"], title=entry["title"],
+                    severity="warning", risk_score=int(entry["risk_score"]),
+                    evidence_strength=max(0, int(entry["evidence_confidence"])) / 100,
+                    reason={
+                        "reason_kind": "analyst_promoted", "rule_id": entry["rule_id"],
+                        "subject": entry["subject"], "observed_count": int(entry["count"]),
+                        "first_contributing_ts": float(entry["first_seen"]),
+                        "last_contributing_ts": float(entry["last_seen"]),
+                    },
+                    asset_refs=store.entity_ids_for_key(entry["subject"]),
+                )
+                incident_id = str(incident["incident_id"])
+            decided = gray_store.decide(entry_id, decision, principal=principal, note=note,
+                                        incident_id=incident_id, commit=False)
+    except ValueError as exc:
+        await ipc.send_to(client_id, "command_error", {"cmd": cmd, "error": str(exc)})
+        return
+    store.add_audit_log("gray_zone_decide",
+                        {"entry_id": entry_id, "decision": decision, "principal": principal,
+                         "note": note[:200], "incident_id": incident_id}, decided["state"])
+    await ipc.broadcast("gray_zone_updated", {"entry": decided})
+    if incident_id:
+        await ipc.broadcast("incidents_updated", {"incidents": store.list_incidents(limit=100)})
+
+
 async def handle_command(
     msg: dict,
     store: Store,
@@ -3089,41 +3183,8 @@ async def handle_command(
     elif cmd == "gray_zone_decide":
         # Quyết định của NGƯỜI qua giao diện: principal lấy từ SO_PEERCRED của
         # kết nối IPC, không từ nội dung lệnh. Không có đường nào khác tới đây.
-        gray_store = gray_zone.GrayZoneStore(store.conn)
-        entry_id = str(msg.get("entry_id", ""))
-        decision = str(msg.get("decision", ""))
-        note = str(msg.get("note", ""))
-        try:
-            entry = gray_store.get(entry_id)
-            if entry is None:
-                raise ValueError("gray-zone entry not found")
-            incident_id = ""
-            if decision == "promote" and entry["state"] == "open":
-                incident = store.open_or_update_incident(
-                    correlation_id=f"ANALYST_PROMOTED:{entry['rule_id']}",
-                    subject=entry["subject"], title=entry["title"],
-                    severity="warning", risk_score=int(entry["risk_score"]),
-                    evidence_strength=max(0, int(entry["evidence_confidence"])) / 100,
-                    reason={
-                        "reason_kind": "analyst_promoted", "rule_id": entry["rule_id"],
-                        "subject": entry["subject"], "observed_count": int(entry["count"]),
-                        "first_contributing_ts": float(entry["first_seen"]),
-                        "last_contributing_ts": float(entry["last_seen"]),
-                    },
-                    asset_refs=store.entity_ids_for_key(entry["subject"]),
-                )
-                incident_id = str(incident["incident_id"])
-            decided = gray_store.decide(entry_id, decision, principal=principal, note=note,
-                                        incident_id=incident_id)
-        except ValueError as exc:
-            await ipc.send_to(client_id, "command_error", {"cmd": cmd, "error": str(exc)})
-            return
-        store.add_audit_log("gray_zone_decide",
-                            {"entry_id": entry_id, "decision": decision, "principal": principal,
-                             "note": note[:200], "incident_id": incident_id}, decided["state"])
-        await ipc.broadcast("gray_zone_updated", {"entry": decided})
-        if incident_id:
-            await ipc.broadcast("incidents_updated", {"incidents": store.list_incidents(limit=100)})
+        await gray_zone_decide_command(store=store, ipc=ipc, client_id=client_id, msg=msg,
+                                       principal=principal)
 
     elif cmd == "incident_set_state":
         # Đóng/mở lại một sự việc từ UI (mục B5). Trước đây store có hàm này
@@ -4034,10 +4095,24 @@ async def main_async(args: argparse.Namespace) -> None:
     for record in store.reconcile_graph_key_formats(GRAPH_KEY_FORMATS):
         logger.warning(
             "Dựng lại đồ thị cho %s (định dạng khoá %d -> %d): xoá %d thực thể, "
-            "%d cạnh. Event và bằng chứng không bị chạm; đồ thị dựng lại từ "
-            "lượt quan sát tới.",
+            "%d cạnh; giữ %d thực thể là bằng chứng incident, %d thực thể đầu mút và "
+            "%d cạnh của chúng (trạng thái %s). Event và bằng chứng không bị chạm; đồ "
+            "thị dựng lại từ lượt quan sát tới.",
             record["entity_type"], record["old_format"], record["new_format"],
-            record["entities_removed"], record["edges_removed"])
+            record["entities_removed"], record["edges_removed"],
+            record["entities_protected"], record["entities_endpoint_retained"],
+            record["edges_retained"], record["status"])
+    # Task 082-A-R1: entities kept because an incident references them still carry
+    # an old key format. Report that on every start - the rebuild is not complete.
+    graph_deferred = store.graph_key_format_deferred()
+    pending_total = sum(max(0, item.get("pending", 0)) for item in graph_deferred.values())
+    _best_effort("graph_key_format_health", store.set_system_health, "graph_key_format",
+                 pending_total, "entities_pending",
+                 "degraded" if graph_deferred else "healthy",
+                 json.dumps({etype: {k: v for k, v in item.items()
+                                     if k not in ("entity_ids", "endpoint_ids", "origin_formats")}
+                             for etype, item in graph_deferred.items()}, default=str)
+                 if graph_deferred else "all graph key formats current")
 
     relearned = store.reconcile_behavior_key_formats(BEHAVIOR_KEY_FORMATS)
     for record in relearned:

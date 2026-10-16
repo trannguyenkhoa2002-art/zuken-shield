@@ -22,6 +22,13 @@ import time
 from shield.common.models import trust_rank
 from shield.evidence.models import Edge, Entity, EvidenceKind, merge_trust
 
+
+# Task 082-A (R-B3): an entity referenced as an incident ASSET (`incident_refs`,
+# ref_kind='asset') is retained evidence. Orphan pruning may remove its obsolete edges
+# but never the node itself, in the same DELETE statement (no read-then-delete window).
+_NOT_INCIDENT_ASSET = ("AND NOT EXISTS (SELECT 1 FROM incident_refs r WHERE r.ref_kind = 'asset' "
+                       "AND r.ref_id = graph_entities.entity_id)")
+
 GRAPH_SCHEMA = """
 -- CHỈ dùng cho bằng chứng KHÔNG phải event: alert, incident, threat-intel.
 --
@@ -354,7 +361,7 @@ class EvidenceGraph:
             "evidence": self.conn.execute("SELECT COUNT(*) FROM evidence_objects").fetchone()[0],
         }
 
-    def drop_entities_of_type(self, entity_type: str) -> dict:
+    def drop_entities_of_type(self, entity_type: str, *, commit: bool = True) -> dict:
         """Xoá mọi thực thể một LOẠI, cùng mọi cạnh chạm vào chúng.
 
         Dùng khi cách dựng `canonical_key` của loại đó đổi: node cũ mang một
@@ -371,24 +378,64 @@ class EvidenceGraph:
 
         KHÔNG chạm `events`, `evidence_objects`, hay thực thể loại khác. Đồ thị
         dựng lại được từ event; event thì không dựng lại được từ đâu cả.
+
+        Task 082-A-R1: an entity referenced as an incident ASSET (`incident_refs`,
+        ref_kind='asset') is retained evidence and is NOT deleted, so the incident
+        reference stays valid. Both DELETEs are write statements in one transaction, so
+        the write lock is taken before anything is read - no read-then-delete window
+        against another connection inserting a reference. `commit=False` runs inside the
+        caller's transaction.
+
+        Task 082-A-R2: the relationship rows of an incident asset are evidence too
+        (relation, endpoints, evidence_refs, trust, derivation, first/last seen,
+        confidence, observation count); a later observation does not restore them. An
+        edge touching ANY incident asset (of any type) is kept untouched, and so is
+        every entity of this type that is an endpoint of a kept edge - no kept edge
+        points at a deleted node. Everything else of this type, and its edges, is still
+        removed. Retained entities and edges keep their old key format and are reported:
+        `protected_ids` (incident assets), `endpoint_ids` (kept only as endpoints of
+        kept edges), `edges_retained`.
         """
-        with self.conn:
-            ids = [row[0] for row in self.conn.execute(
-                "SELECT entity_id FROM graph_entities WHERE entity_type=?",
-                (str(entity_type),)).fetchall()]
-            if not ids:
-                return {"entities_removed": 0, "edges_removed": 0}
-            edges = 0
-            for start in range(0, len(ids), 200):
-                batch = ids[start:start + 200]
-                marks = ",".join("?" * len(batch))
-                edges += self.conn.execute(
-                    f"DELETE FROM graph_edges WHERE src_id IN ({marks}) "
-                    f"OR dst_id IN ({marks})", batch + batch).rowcount
-            removed = self.conn.execute(
-                "DELETE FROM graph_entities WHERE entity_type=?",
-                (str(entity_type),)).rowcount
-        return {"entities_removed": int(removed or 0), "edges_removed": int(edges or 0)}
+        if commit:
+            with self.conn:
+                return self._drop_entities_of_type(entity_type)
+        return self._drop_entities_of_type(entity_type)
+
+    def _drop_entities_of_type(self, entity_type: str) -> dict:
+        kind = str(entity_type)
+        # (1) Edges of this type, except those touching an incident asset at either end.
+        edges = self.conn.execute(
+            "DELETE FROM graph_edges WHERE "
+            "(src_id IN (SELECT entity_id FROM graph_entities WHERE entity_type=?) OR "
+            "dst_id IN (SELECT entity_id FROM graph_entities WHERE entity_type=?)) "
+            "AND NOT EXISTS (SELECT 1 FROM incident_refs r WHERE r.ref_kind = 'asset' "
+            "AND r.ref_id = graph_edges.src_id) "
+            "AND NOT EXISTS (SELECT 1 FROM incident_refs r WHERE r.ref_kind = 'asset' "
+            "AND r.ref_id = graph_edges.dst_id)",
+            (kind, kind)).rowcount
+        # (2) Entities of this type: not an incident asset, and - after (1) - not an
+        # endpoint of any remaining (= kept) edge.
+        removed = self.conn.execute(
+            "DELETE FROM graph_entities WHERE entity_type=? "
+            "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.src_id = graph_entities.entity_id) "
+            "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.dst_id = graph_entities.entity_id) "
+            + _NOT_INCIDENT_ASSET, (kind,)).rowcount
+        protected: list[str] = []
+        endpoints: list[str] = []
+        for entity_id, is_asset in self.conn.execute(
+                "SELECT g.entity_id, EXISTS (SELECT 1 FROM incident_refs r WHERE r.ref_kind = 'asset' "
+                "AND r.ref_id = g.entity_id) FROM graph_entities g WHERE g.entity_type=? "
+                "ORDER BY g.entity_id", (kind,)).fetchall():
+            (protected if is_asset else endpoints).append(entity_id)
+        retained_edges = self.conn.execute(
+            "SELECT COUNT(*) FROM graph_edges WHERE "
+            "src_id IN (SELECT entity_id FROM graph_entities WHERE entity_type=?) OR "
+            "dst_id IN (SELECT entity_id FROM graph_entities WHERE entity_type=?)",
+            (kind, kind)).fetchone()[0]
+        return {"entities_removed": int(removed or 0), "edges_removed": int(edges or 0),
+                "entities_protected": len(protected), "entities_endpoint_retained": len(endpoints),
+                "edges_retained": int(retained_edges or 0),
+                "protected_ids": protected, "endpoint_ids": endpoints}
 
     def _prune_orphan_entities(self, after: str, limit: int) -> tuple[int, str]:
         """Xoá thực thể không còn cạnh, trong một cửa sổ `limit` thực thể có con trỏ.
@@ -414,7 +461,8 @@ class EvidenceGraph:
             removed += int(self.conn.execute(
                 f"DELETE FROM graph_entities WHERE entity_id IN ({marks}) "
                 "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.src_id = graph_entities.entity_id) "
-                "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.dst_id = graph_entities.entity_id)",
+                "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.dst_id = graph_entities.entity_id) "
+                + _NOT_INCIDENT_ASSET,
                 chunk).rowcount or 0)
         return removed, (ids[-1] if len(ids) >= limit else "")
 
@@ -499,7 +547,8 @@ class EvidenceGraph:
         elif removed_edges or removed_evidence:
             removed_entities = self.conn.execute(
                 "DELETE FROM graph_entities WHERE entity_id NOT IN "
-                "(SELECT src_id FROM graph_edges UNION SELECT dst_id FROM graph_edges)"
+                "(SELECT src_id FROM graph_edges UNION SELECT dst_id FROM graph_edges) "
+                + _NOT_INCIDENT_ASSET
             ).rowcount
         return {"evidence_removed": removed_evidence, "edges_removed": removed_edges,
                 "entities_removed": removed_entities, "edges_scanned": scanned,

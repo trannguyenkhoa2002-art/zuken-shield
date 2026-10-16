@@ -187,6 +187,9 @@ INTENTIONAL_UNKNOWN: dict[str, str] = {
         "sức khoẻ nội bộ — checkpoint pháp chứng không hợp lệ lúc khởi động",
     "SHIELD_STORAGE_SIZE_CAP_STALLED":
         "sức khoẻ lưu trữ — trần dung lượng dừng vì xoá không thu hồi được",
+    # Task 082-A: retention paused because incident-evidence links cannot be verified.
+    "SHIELD_STORAGE_RETENTION_PROTECTION_UNVERIFIABLE":
+        "sức khoẻ lưu trữ — tạm dừng xoá theo hạn vì không xác minh được liên kết bằng chứng",
 }
 
 # Họ `rule_id` sinh động, khai theo TIỀN TỐ. `problems.py` dựng id bằng
