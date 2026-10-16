@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from shield.agent import storage_health
 from shield.common import sdnotify, sqlite_errors
 from shield.common.diaglog import LockSnapshot, RateLimiter, TrackedRLock, event
 from shield.common.models import Alert, Event
@@ -110,6 +111,30 @@ CORRUPTION_MARKER_SUFFIX = ".corruption-suspected"
 CHECKPOINT_BUSY_TIMEOUT_MS = 250
 # Bounded incremental vacuum: at most this many free pages returned per call.
 INCREMENTAL_VACUUM_PAGES = 2048
+# Task 082-B physical reclamation (Reclamation Plan §2-3).
+NEW_DATABASE_PAGE_SIZE = 4096
+AUTO_VACUUM_INCREMENTAL = 2
+AUTO_VACUUM_MODES = {0: "none", 1: "full", 2: "incremental"}
+# At most this many `incremental_vacuum` calls per maintenance pass. A limit, not a
+# quota: the pass stops early when anything is busy.
+RECLAIM_MAX_CALLS = 64
+# Pages per call. INCREMENTAL_VACUUM_PAGES (2,048) is the approved CEILING; the default
+# is lower because the per-call lock-hold target (RECLAIM_LOCK_HOLD_TARGET_S) is the
+# binding rule. Measured on ext4 with a cold page cache (100 MB fixture, oldest half
+# deleted, so every call relocates live pages): 2,048 pages held the lock 0.10-0.51 s,
+# 512 pages 0.03-0.05 s, 256 pages 0.02-0.04 s. 64 x 256 pages = 64 MiB per pass.
+RECLAIM_PAGES_PER_CALL = 256
+RECLAIM_MIN_PAGES_PER_CALL = 32
+# A call that held the connection lock longer than this halves the page count of the
+# remaining calls of the pass (never below the minimum, never grown back).
+RECLAIM_LOCK_HOLD_TARGET_S = 0.05
+# Wait at most this long for the shared connection lock before a call; a longer
+# wait means another writer is active and the pass yields instead of queueing.
+RECLAIM_LOCK_WAIT_S = 0.25
+# SQLite busy timeout DURING one call (restored afterwards). The shared connection
+# normally waits 5 s for another connection's write lock, while holding the process
+# lock; a vacuum call must not, so a busy writer ends the pass after this long.
+RECLAIM_BUSY_TIMEOUT_MS = 50
 
 SCHEMA_VERSION = 11
 CONFIG_SCHEMA_VERSION = 1
@@ -934,15 +959,31 @@ class Store:
         self._health_touch: dict[str, float] = {}
         self.recovery: dict | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        existed = self.path.exists() and self.path.stat().st_size > 0
+        existed = self._database_has_content(self.path)
+        if not existed:
+            # Task 082-B-R1: an empty main file next to a non-empty WAL / rollback
+            # journal is not "new": it is a database whose state is unknown. Refused
+            # before SQLite opens it (opening could replay or reset the sidecar).
+            self._refuse_orphaned_sidecars()
         self.conn = _ThreadSafeConnection(
             sqlite3.connect(self.path, check_same_thread=False, timeout=STARTUP_BUSY_TIMEOUT_S))
         if existed:
             try:
                 ok, message = self._startup_integrity(deep=not defer_integrity)
+                incomplete = self._incomplete_initialization() if ok else None
             except BaseException:
                 self.conn.close()
                 raise
+            if incomplete:
+                # Task 082-B-R1: a first initialisation that never completed. Refused on
+                # EVERY start (nothing is written here, so a restart cannot turn it into an
+                # accepted database), never repaired, renamed or treated as corruption.
+                self.conn.close()
+                raise DatabaseUnavailableError(
+                    f"database at {self.path} is an incomplete Shield initialisation ({incomplete}); "
+                    "it was left in place (not repaired, renamed or deleted). It holds no completed "
+                    "Shield schema. After confirming the path, an operator may move it aside so that "
+                    "a new database is initialised and verified.")
             if not ok:
                 self.conn.close()
                 if not recover_corrupt:
@@ -954,22 +995,30 @@ class Store:
                     sqlite3.connect(self.path, check_same_thread=False)
                 )
                 existed = False
-        self.conn.execute("PRAGMA foreign_keys=ON;")
-        self.conn.execute("PRAGMA busy_timeout=5000;")
-        self.conn.execute("PRAGMA journal_mode=WAL;")
-        # NORMAL, không FULL: với WAL, database vẫn luôn nhất quán; thứ đổi là
-        # mất điện có thể làm mất vài giao dịch CUỐI. Đo trên máy thật
-        # (30/09/2026): FULL fsync ở mọi commit, 3,7 ms/commit, ~2,4 commit
-        # mỗi event -> 9 ms CPU/event, agent 36 % một lõi ở 38 event/giây.
-        # NORMAL: 0,014 ms/commit. Forensic ledger vẫn fsync từng lần ghi —
-        # xem `_append_forensic_record` và `_ThreadSafeConnection`.
-        self.conn.execute("PRAGMA synchronous=NORMAL;")
-        if not existed:
-            # CHỈ đặt được trên database còn rỗng: đổi auto_vacuum trên database
-            # đã có dữ liệu đòi một lượt VACUUM viết lại toàn bộ file. Với bản
-            # cài mới thì từ đây DELETE trả lại đĩa thật; với database cũ,
-            # `_enforce_size_cap` đo dung lượng LOGIC nên vẫn chặn được đà lớn.
-            self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+        # Task 082-B: "a brand-new file" (initialise and verify auto_vacuum) is a
+        # separate question from "create the schema without a migration" (`existed`).
+        # After corruption recovery `existed` is False, but the file at the path is
+        # the RESCUED database (or a restored backup), not a new one: it keeps the
+        # existing-file settings. Recovery that leaves no content gets a fresh init.
+        new_file = not self._database_has_content(self.path)
+        if not new_file:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+            self.conn.execute("PRAGMA busy_timeout=5000;")
+            self.conn.execute("PRAGMA journal_mode=WAL;")
+            # NORMAL, không FULL: với WAL, database vẫn luôn nhất quán; thứ đổi là
+            # mất điện có thể làm mất vài giao dịch CUỐI. Đo trên máy thật
+            # (30/09/2026): FULL fsync ở mọi commit, 3,7 ms/commit, ~2,4 commit
+            # mỗi event -> 9 ms CPU/event, agent 36 % một lõi ở 38 event/giây.
+            # NORMAL: 0,014 ms/commit. Forensic ledger vẫn fsync từng lần ghi —
+            # xem `_append_forensic_record` và `_ThreadSafeConnection`.
+            self.conn.execute("PRAGMA synchronous=NORMAL;")
+            # Task 082-B: an EXISTING file keeps whatever auto_vacuum mode it has.
+            # Changing it needs a full VACUUM (an exclusive rewrite of the whole
+            # file), which is never done automatically; the mode is only reported.
+        else:
+            self._initialize_new_database()
+        self.auto_vacuum_mode = AUTO_VACUUM_MODES.get(
+            int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0]), "unknown")
         previous_version = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
         self.schema_outdated = bool(existed and previous_version < SCHEMA_VERSION)
         if existed and not allow_migration:
@@ -998,16 +1047,114 @@ class Store:
                     self.path.parent / "backups" /
                     f"shield-pre-migration-v{previous_version}-{int(time.time())}.db"
                 )
-        self.conn.executescript(SCHEMA)
-        self._migrate_schema()
-        self.conn.executescript(SCHEMA_INDEXES)
-        self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        self.conn.commit()
+        if new_file:
+            # Task 082-B-R1: a failure while creating the schema of a NEW database is a
+            # typed start-up failure (agent: exit 75). DDL commits statement by statement,
+            # so the file may keep part of the schema; `user_version` stays 0, which
+            # `_incomplete_initialization` refuses on every later start.
+            try:
+                self._create_schema()
+            except sqlite3.DatabaseError as exc:
+                self.conn.close()
+                kind = sqlite_errors.classify(exc)
+                raise DatabaseUnavailableError(
+                    f"new database initialisation failed while creating the schema at {self.path}: "
+                    f"{sqlite_errors.describe(exc)}; the incomplete file was left in place (not renamed, "
+                    "not deleted) and will be refused at the next start",
+                    kind=sqlite_errors.UNAVAILABLE if kind == sqlite_errors.CORRUPT else kind) from exc
+        else:
+            self._create_schema()
         self._backfill_device_identities()
         self._fix_group_permissions()
         if self.recovery:
             self.set_baseline("recovered_from_corruption_ts", str(self.recovery["ts"]))
             self.set_baseline("recovered_from_corruption_detail", json.dumps(self.recovery))
+
+    def _create_schema(self) -> None:
+        """Schema, additive migrations, indexes, then `user_version` LAST: the version is
+        the completion indicator every Shield release has written only after the rest."""
+        self.conn.executescript(SCHEMA)
+        self._migrate_schema()
+        self.conn.executescript(SCHEMA_INDEXES)
+        self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        self.conn.commit()
+
+    @staticmethod
+    def _database_has_content(path: Path) -> bool:
+        """Decided BEFORE the file is opened: a missing or zero-length file is NEW."""
+        return path.exists() and path.stat().st_size > 0
+
+    def _refuse_orphaned_sidecars(self) -> None:
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(str(self.path) + suffix)
+            try:
+                size = sidecar.stat().st_size
+            except FileNotFoundError:
+                continue
+            if size > 0:
+                raise DatabaseUnavailableError(
+                    f"database file {self.path} is missing or empty but {sidecar.name} holds {size} bytes; "
+                    "the state is unknown, so nothing was opened, initialised, renamed or deleted")
+
+    def _incomplete_initialization(self) -> str | None:
+        """Why an EXISTING file is a first initialisation that never completed, or None.
+
+        Read-only. Every Shield release writes `user_version` only after the schema,
+        migrations and indexes (`_create_schema`), so:
+        - `user_version = 0` and an empty `sqlite_master`: no Shield schema at all - a
+          start that failed after SQLite wrote the header (e.g. the settings were not
+          verified). It holds no data, whatever its auto_vacuum mode;
+        - `user_version = 0`, schema objects present, `auto_vacuum = INCREMENTAL`: a
+          Task 082-B fresh initialisation (verified settings) that failed while creating
+          the schema. Before 082-B no Shield file had INCREMENTAL, so this cannot be a
+          legacy database.
+        A file with `user_version = 0`, objects and `auto_vacuum = NONE` (a database from
+        before schema versioning, or an interrupted pre-082-B start) keeps the existing
+        migration path, with its pre-migration backup.
+        """
+        if int(self.conn.execute("PRAGMA user_version").fetchone()[0]) != 0:
+            return None
+        objects = int(self.conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0])
+        if objects == 0:
+            return "no schema, user_version=0"
+        if int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == AUTO_VACUUM_INCREMENTAL:
+            return f"partial schema ({objects} objects), user_version=0, auto_vacuum=INCREMENTAL"
+        return None
+
+    def _initialize_new_database(self) -> None:
+        """Task 082-B: settings of a brand-new database file, verified before any schema.
+
+        `auto_vacuum` can only be chosen before page 1 is written, and switching to
+        WAL writes page 1. The 082-A order (WAL first) therefore left every new
+        database at `auto_vacuum=NONE`, silently: deletions refilled the freelist
+        but the file never shrank. The order is now page size, auto_vacuum, WAL,
+        then the connection settings, and the result is read back. A new file
+        whose settings cannot be verified is refused with a typed error - it is
+        never renamed, deleted or overwritten to make initialisation pass.
+        """
+        try:
+            self.conn.execute(f"PRAGMA page_size={NEW_DATABASE_PAGE_SIZE};")
+            self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+            self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+            self.conn.execute("PRAGMA busy_timeout=5000;")
+            self.conn.execute("PRAGMA synchronous=NORMAL;")    # see the existing-file branch
+            auto_vacuum = int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+            journal_mode = str(self.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        except sqlite3.DatabaseError as exc:
+            self.conn.close()
+            kind = sqlite_errors.classify(exc)
+            raise DatabaseUnavailableError(
+                f"new database initialisation failed at {self.path}: {sqlite_errors.describe(exc)}; "
+                "the file was left in place (not renamed, not deleted)",
+                kind=sqlite_errors.UNAVAILABLE if kind == sqlite_errors.CORRUPT else kind) from exc
+        if auto_vacuum != AUTO_VACUUM_INCREMENTAL or journal_mode != "wal":
+            self.conn.close()
+            raise DatabaseUnavailableError(
+                f"new database initialisation not verified at {self.path}: auto_vacuum={auto_vacuum} "
+                f"(expected {AUTO_VACUUM_INCREMENTAL} INCREMENTAL), journal_mode={journal_mode} "
+                "(expected wal); no schema was written and the file was left in place "
+                "(not renamed, not deleted)")
 
     PRE_UPGRADE_REUSE_S = 3600.0
 
@@ -1728,10 +1875,16 @@ class Store:
     def database_stats(self) -> dict:
         page_count = int(self.conn.execute("PRAGMA page_count").fetchone()[0])
         page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        reclamation = self.storage_reclamation_status()
         return {
             "schema_version": int(self.conn.execute("PRAGMA user_version").fetchone()[0]),
             "database_bytes": page_count * page_size,
             "wal_bytes": Path(str(self.path) + "-wal").stat().st_size if Path(str(self.path) + "-wal").exists() else 0,
+            # Task 082-B (additive): logical vs physical, never one reported as the other.
+            "live_data_bytes": reclamation["live_data_bytes"],
+            "freelist_bytes": reclamation["freelist_bytes"],
+            "file_bytes": reclamation["file_bytes"],
+            "auto_vacuum_mode": reclamation["auto_vacuum_mode"],
         }
 
     def _fix_group_permissions(self) -> None:
@@ -2862,6 +3015,7 @@ class Store:
     def maintain(
         self, event_days: int = 30, alert_days: int = 90,
         snapshot_days: int = 30, database_max_bytes: int = 0,
+        *, reclaim: bool = True, wal_warning_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Bound DB growth; forensic ledger is deliberately never pruned here.
 
@@ -2966,6 +3120,19 @@ class Store:
             ai_pruned = InvestigationAudit(self.conn).prune()
         # Vùng xám: chỉ mục ĐÃ QUYẾT ĐỊNH quá hạn alert mới bị xoá.
         GrayZoneStore(self.conn).prune(now_ts - alert_days * 86400)
+        # Task 082-B: physical reclamation runs LAST, after every deletion of this
+        # pass, bounded and gated (`reclaim_free_pages`). The size cap above is
+        # logical (data pages) and is reported separately: meeting it does not mean
+        # the file shrank, and a larger file does not mean the cap failed.
+        live_after = self.database_page_bytes()
+        size_cap = {"cap_bytes": int(database_max_bytes), "live_data_bytes": live_after,
+                    "met": (live_after <= int(database_max_bytes)) if database_max_bytes > 0 else None}
+        if reclaim:
+            reclamation = self.reclaim_free_pages(wal_warning_bytes=wal_warning_bytes)
+        else:
+            reclamation = {"status": "skipped", "pending_reason": "not_requested",
+                           **self.storage_reclamation_status(),
+                           "reclaimed_bytes": 0, "reclaimed_bytes_last_pass": 0, "calls": 0}
         # CÒN VIỆC KHÔNG. Mỗi lượt bị chặn trần, nên "đã chạy xong một lượt"
         # không còn đồng nghĩa với "đã dọn xong". Vòng bảo trì đọc cờ này để
         # quay lại sớm thay vì ngủ tiếp sáu tiếng trong lúc database vẫn ở trên
@@ -2979,6 +3146,9 @@ class Store:
             # A stalled cap must NOT bring the loop back for more deletion.
             or (database_max_bytes > 0 and stalled is None
                 and self.database_page_bytes() > int(database_max_bytes))
+            # Free pages remain only because this pass used its whole call budget:
+            # come back soon. A BUSY reader, writer or WAL never brings it back early.
+            or reclamation.get("pending_reason") == "call_budget_exhausted"
         )
         if unverifiable:
             retention_status = "protection_unverifiable"
@@ -3007,6 +3177,8 @@ class Store:
             "ai_traces_deleted": ai_pruned["traces_removed"],
             "investigations_deleted": ai_pruned["investigations_removed"],
             "more_work": more_work,
+            "size_cap": size_cap,
+            "storage_reclamation": reclamation,
         }
 
     def _retention_unverifiable_linkage(self) -> dict[str, int]:
@@ -3045,7 +3217,7 @@ class Store:
         self.set_baseline(GRAPH_ENTITY_CURSOR_KEY, result.get("next_entity_cursor", ""))
         return result
 
-    def _compact(self, checkpoint: str | None, *, vacuum: bool = True) -> None:
+    def _compact(self, checkpoint: str | None, *, vacuum: bool = False) -> None:
         """Checkpoint WAL và trả trang tự do — TỐI ƯU, không bao giờ làm hỏng lượt bảo trì.
 
         Máy thật, 29/09/2026, lượt bảo trì đầu tiên sau khi cài 3.0.0a4:
@@ -3064,11 +3236,9 @@ class Store:
             if result.get("error") or result.get("busy"):
                 logger.info(event("wal_checkpoint_deferred", **result))
         if vacuum:
-            try:
-                # Bounded: at most INCREMENTAL_VACUUM_PAGES free pages per call.
-                self.conn.execute(f"PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES})")
-            except sqlite3.OperationalError as exc:
-                logger.info("incremental_vacuum bị từ chối (%s); thử lại ở lượt sau", exc)
+            # Task 082-B: ONE gated, bounded call (the same rules as a reclamation
+            # pass). Maintenance itself reclaims through `reclaim_free_pages`.
+            self.reclaim_free_pages(max_calls=1, checkpoint=False)
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> dict:
         """One WAL checkpoint on a dedicated, short-lived connection (Task 081, U6).
@@ -3096,6 +3266,183 @@ class Store:
         finally:
             if conn is not None:
                 conn.close()
+
+    def _wal_file_bytes(self) -> int | None:
+        """`stat()` length of the WAL; a missing WAL is 0, an unreadable one is None (unknown)."""
+        try:
+            return int(Path(str(self.path) + "-wal").stat().st_size)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return None
+
+    def storage_reclamation_status(self) -> dict[str, Any]:
+        """Logical vs physical storage, measured now (Task 082-B, Reclamation Plan §1).
+
+        - `live_data_bytes`: (page_count - freelist_count) x page_size, the size-cap metric;
+        - `freelist_bytes`: free pages SQLite reuses; still allocated on disk;
+        - `file_bytes` / `wal_bytes`: `stat()` lengths of the main file and the WAL
+          (`None` when a length cannot be read: unknown, never 0);
+        - `shrink_pending_bytes`: main file beyond the database's page count - an
+          `incremental_vacuum` whose truncation waits for a checkpoint;
+        - `reclamation_pending`: an incremental database that still holds free pages
+          or an unapplied shrink. A NONE database reports `reclamation_supported`
+          False: its free pages are reused, but the file never shrinks.
+        """
+        with self.conn.locked():
+            mode = int(self.conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+            page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+            page_count = int(self.conn.execute("PRAGMA page_count").fetchone()[0])
+            freelist = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        try:
+            file_bytes: int | None = int(self.path.stat().st_size)
+        except OSError:
+            file_bytes = None
+        logical_file = page_count * page_size
+        shrink_pending = max(0, file_bytes - logical_file) if file_bytes is not None else 0
+        supported = mode == AUTO_VACUUM_INCREMENTAL
+        return {
+            "live_data_bytes": max(0, page_count - freelist) * page_size,
+            "freelist_bytes": freelist * page_size,
+            "file_bytes": file_bytes,
+            "wal_bytes": self._wal_file_bytes(),
+            "auto_vacuum_mode": AUTO_VACUUM_MODES.get(mode, "unknown"),
+            "reclamation_supported": supported,
+            "reclamation_pending": supported and (freelist > 0 or shrink_pending > 0),
+            "page_size": page_size, "page_count": page_count, "freelist_count": freelist,
+            "shrink_pending_bytes": shrink_pending,
+        }
+
+    def reclaim_free_pages(self, *, wal_warning_bytes: int | None = None,
+                           max_calls: int = RECLAIM_MAX_CALLS,
+                           pages_per_call: int = RECLAIM_PAGES_PER_CALL,
+                           checkpoint: bool = True) -> dict[str, Any]:
+        """Return free pages to the filesystem in bounded steps (Task 082-B, Plan §3).
+
+        Only on an `auto_vacuum=INCREMENTAL` database, outside any open transaction
+        on the shared connection, and only while the WAL is measured and below the
+        warning level. At most `max_calls` calls of `incremental_vacuum(pages)`, `pages`
+        at most `pages_per_call` (itself capped at INCREMENTAL_VACUUM_PAGES) and halved
+        for the rest of the pass after any call that held the lock longer than
+        RECLAIM_LOCK_HOLD_TARGET_S; each call is its own short autocommit transaction
+        under the connection lock, which is released between calls. A busy lock or a busy writer ends the pass - it is
+        never waited out. The file only shrinks when a checkpoint copies the shorter
+        database back, so one TRUNCATE checkpoint on the dedicated connection follows;
+        a busy checkpoint is reported as pending, not retried. `reclaimed_bytes` is
+        the measured decrease of the main file's `stat()` length, nothing else.
+        Never a full VACUUM, never an integrity scan.
+        """
+        if wal_warning_bytes is None:
+            wal_warning_bytes = storage_health.StorageThresholds.from_env().wal_warning_mib * storage_health.MIB
+        pages = max(1, min(int(pages_per_call), INCREMENTAL_VACUUM_PAGES))
+        before = self.storage_reclamation_status()
+        result: dict[str, Any] = {
+            "status": "complete", "pending_reason": None, "calls": 0, "pages_per_call": pages,
+            "pages_per_call_final": pages, "calls_over_hold_target": 0,
+            "max_calls": int(max_calls), "lock_hold_max_s": 0.0, "lock_hold_total_s": 0.0,
+            "checkpoint": None, "error": None, "wal_warning_bytes": int(wal_warning_bytes),
+            "before": before,
+        }
+
+        def finish(status: str, reason: str | None = None) -> dict[str, Any]:
+            after = self.storage_reclamation_status()
+            result["status"], result["pending_reason"] = status, reason
+            result["after"] = after
+            delta = (before["file_bytes"] - after["file_bytes"]
+                     if before["file_bytes"] is not None and after["file_bytes"] is not None else None)
+            result["file_bytes_delta"] = None if delta is None else -delta
+            result["reclaimed_bytes"] = max(0, delta) if delta is not None else 0
+            result["freelist_pages_released"] = before["freelist_count"] - after["freelist_count"]
+            if status == "complete" and after["reclamation_pending"]:
+                result["status"], result["pending_reason"] = "pending", reason or "free_pages_remain"
+            for key in ("live_data_bytes", "freelist_bytes", "file_bytes", "wal_bytes", "auto_vacuum_mode",
+                        "reclamation_supported", "reclamation_pending", "shrink_pending_bytes"):
+                result[key] = after[key]
+            result["reclaimed_bytes_last_pass"] = result["reclaimed_bytes"]
+            return result
+
+        if not before["reclamation_supported"]:
+            return finish("unsupported", f"auto_vacuum={before['auto_vacuum_mode']}")
+        if self.conn.in_transaction:
+            # A caller-owned transaction: a vacuum here would join it (and could only
+            # be undone with it). Never commit or roll back someone else's work.
+            return finish("skipped", "caller_transaction_open")
+
+        def wal_gate() -> str | None:
+            wal = self._wal_file_bytes()
+            if wal is None:
+                return "wal_unknown"
+            if wal >= wal_warning_bytes:
+                return "wal_at_or_above_warning"
+            return None
+
+        blocked = wal_gate()
+        if blocked:
+            return finish("skipped", blocked)
+        stop: str | None = None
+        while result["calls"] < max_calls:
+            if int(self.conn.execute("PRAGMA freelist_count").fetchone()[0]) == 0:
+                break
+            if result["calls"]:
+                stop = wal_gate()
+                if stop:
+                    break
+            if not self.conn.acquire_lock(RECLAIM_LOCK_WAIT_S):
+                stop = "connection_lock_busy"
+                break
+            started = time.monotonic()
+            try:
+                if self.conn.in_transaction:
+                    stop = "caller_transaction_open"
+                    break
+                previous_timeout = int(self.conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                self.conn.execute(f"PRAGMA busy_timeout={RECLAIM_BUSY_TIMEOUT_MS}")
+                try:
+                    self.conn.execute(f"PRAGMA incremental_vacuum({pages})")
+                finally:
+                    self.conn.execute(f"PRAGMA busy_timeout={previous_timeout}")
+                result["calls"] += 1
+            except sqlite3.DatabaseError as exc:
+                kind = sqlite_errors.classify(exc)
+                result["error"] = sqlite_errors.describe(exc)
+                if kind == sqlite_errors.CORRUPT:
+                    # SQLite itself reported corruption: record it for the next start's
+                    # deep check (Task 081 U2) and fail the pass loudly.
+                    try:
+                        self.mark_corruption_suspected(f"incremental_vacuum: {result['error']}")
+                    except OSError as marker_exc:     # never mask the corruption itself
+                        logger.critical(event("corruption_marker_failed", reason=repr(marker_exc)[:200]))
+                    raise
+                stop = "writer_busy" if kind == sqlite_errors.BUSY else f"error_{kind}"
+                break
+            finally:
+                held = time.monotonic() - started
+                self.conn.release_lock()
+                result["lock_hold_max_s"] = max(result["lock_hold_max_s"], round(held, 6))
+                result["lock_hold_total_s"] = round(result["lock_hold_total_s"] + held, 6)
+                if held > RECLAIM_LOCK_HOLD_TARGET_S:
+                    # Slow storage (cold cache, busy disk): smaller calls for the rest of
+                    # the pass. Reported, so an over-target call is never hidden.
+                    result["calls_over_hold_target"] += 1
+                    pages = max(min(RECLAIM_MIN_PAGES_PER_CALL, pages), pages // 2)
+                    result["pages_per_call_final"] = pages
+        freelist_left = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0])
+        if stop is None and freelist_left and result["calls"] >= max_calls:
+            stop = "call_budget_exhausted"
+        if stop and stop.startswith("error_"):
+            return finish("error", stop)
+        if checkpoint and (result["calls"] or before["shrink_pending_bytes"]):
+            if self._wal_file_bytes() is None:
+                return finish("pending", stop or "wal_unknown")
+            ck = self.checkpoint_wal("TRUNCATE")
+            result["checkpoint"] = ck
+            if ck.get("error"):
+                return finish("pending", stop or "checkpoint_error")
+            if ck.get("busy"):
+                return finish("pending", stop or "checkpoint_busy")
+        elif result["calls"]:
+            return finish("pending", stop or "checkpoint_not_attempted")
+        return finish("pending" if stop else "complete", stop)
 
     def _enforce_size_cap(self, maximum_bytes: int, batch: int = 50_000,
                           max_batches: int = SIZE_CAP_MAX_BATCHES) -> int:
@@ -3219,10 +3566,10 @@ class Store:
             self._compact("TRUNCATE", vacuum=False)
             if self._size_cap_stalled is not None:
                 break
-            # Trả trang tự do về hệ điều hành nếu database này bật được
-            # auto_vacuum (bản cài mới). Không bật thì đây là no-op, và trần
-            # vẫn có tác dụng nhờ đo dung lượng logic.
-            self._compact(None)
+            # Task 082-B: free pages are NOT returned here any more. The cap measures
+            # data pages, which `incremental_vacuum` does not change; physical
+            # reclamation runs once per pass at the end of `maintain`, under the
+            # per-pass call budget and the WAL gate.
         if removed:
             logger.warning(
                 "Cắt bớt %d event cũ nhất để giữ database dưới %d byte", removed, maximum_bytes)

@@ -843,6 +843,45 @@ def _storage_alert(store: Store, transition: dict, monitor: StorageMonitor) -> A
     )
 
 
+# Task 082-B: the seven approved `storage_reclamation` fields, in this order.
+STORAGE_RECLAMATION_FIELDS = ("live_data_bytes", "freelist_bytes", "file_bytes", "wal_bytes",
+                              "auto_vacuum_mode", "reclaimed_bytes_last_pass", "reclamation_pending")
+
+
+def publish_storage_reclamation(store: Store, reclamation: dict | None = None) -> None:
+    """`storage_reclamation` health row: PHYSICAL storage, separate from the logical cap.
+
+    `reclamation` is a `reclaim_free_pages` result; without one (start-up) the state
+    is measured now and nothing is reclaimed. A NONE database is never "healthy":
+    its file cannot shrink, whatever the size cap says.
+    """
+    if reclamation is None:
+        try:
+            measured = store.storage_reclamation_status()
+        except (sqlite3.DatabaseError, OSError) as exc:
+            logger.warning(event("storage_reclamation_unmeasured", reason=sqlite_errors.describe(exc)[:200]))
+            return
+        reclamation = {**measured, "status": "not_run", "pending_reason": None,
+                       "reclaimed_bytes_last_pass": None}
+    detail = {key: reclamation.get(key) for key in STORAGE_RECLAMATION_FIELDS}
+    detail.update(status=reclamation.get("status"), pending_reason=reclamation.get("pending_reason"),
+                  calls=reclamation.get("calls"), lock_hold_max_s=reclamation.get("lock_hold_max_s"),
+                  error=reclamation.get("error"))
+    if reclamation.get("auto_vacuum_mode") != "incremental":
+        state = "degraded"                # physical reclamation unavailable on this file
+    elif reclamation.get("status") == "error":
+        state = "failed"
+    elif reclamation.get("status") == "skipped":
+        state = "degraded"
+    elif reclamation.get("reclamation_pending"):
+        state = "draining"
+    else:
+        state = "healthy"
+    pending = int(reclamation.get("freelist_bytes") or 0) + int(reclamation.get("shrink_pending_bytes") or 0)
+    _best_effort("storage_reclamation_health", store.set_system_health, "storage_reclamation",
+                 pending, "bytes_pending", state, json.dumps(detail, default=str))
+
+
 async def storage_watch_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor,
                              governor: PersistenceGovernor, interval_s: float = 60.0) -> None:
     """Measure WAL and disk every minute; alert only on transitions (Task 081, U7)."""
@@ -897,8 +936,13 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
             result = await asyncio.to_thread(
                 store.maintain, policy.event_days, policy.alert_days, policy.snapshot_days,
                 policy.database_max_bytes,
+                wal_warning_bytes=(monitor.thresholds.wal_warning_mib * storage_health.MIB
+                                   if monitor is not None else None),
             )
             steps["retention_and_size_cap"] = time.monotonic() - step_started
+            reclamation = result.get("storage_reclamation") or {}
+            if reclamation:
+                publish_storage_reclamation(store, reclamation)
             step_started = time.monotonic()
             pcap_dir = Path(os.environ.get("SHIELD_PCAP_DIR", "/var/lib/shield/pcaps"))
             result["pcap"] = await asyncio.to_thread(
@@ -1046,6 +1090,10 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                     graph_entities_deleted=result.get("graph_entities_deleted"),
                     db_used_mb=used_mb, db_cap_mb=cap_mb, over_cap=used_mb > cap_mb,
                     wal_mb=wal_size_mb(str(store.path)),
+                    reclamation=reclamation.get("status"),
+                    reclamation_pending_reason=reclamation.get("pending_reason"),
+                    reclaimed_mb=(reclamation.get("reclaimed_bytes_last_pass") or 0) / 2**20,
+                    db_file_mb=(reclamation.get("file_bytes") or 0) / 2**20,
                     steps=",".join(f"{k}:{v:.2f}s" for k, v in steps.items()) or None,
                     next_in_s=MAINTENANCE_BUSY_INTERVAL_S if result.get("more_work") else MAINTENANCE_INTERVAL_S))
             store.set_system_health(
@@ -4113,6 +4161,10 @@ async def main_async(args: argparse.Namespace) -> None:
                                      if k not in ("entity_ids", "endpoint_ids", "origin_formats")}
                              for etype, item in graph_deferred.items()}, default=str)
                  if graph_deferred else "all graph key formats current")
+
+    # Task 082-B: report physical reclamation support from the first second (a
+    # pre-082-B database stays auto_vacuum=NONE and is reported as such).
+    publish_storage_reclamation(store)
 
     relearned = store.reconcile_behavior_key_formats(BEHAVIOR_KEY_FORMATS)
     for record in relearned:
