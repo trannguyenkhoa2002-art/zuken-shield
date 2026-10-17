@@ -29,6 +29,7 @@ import dataclasses
 import ipaddress
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -60,12 +61,12 @@ from shield.agent.detectors.mitm import BASELINE_GW_IP, BASELINE_GW_MAC, MitmDet
 from shield.agent.detectors.portscan import PortscanDetector
 from shield.agent.detectors.unknown_device import UnknownDeviceDetector
 from shield.agent.ipc import IpcServer
-from shield.agent.livestats import LiveStats, idle_sources
+from shield.agent.livestats import RATE_WINDOW_S, LiveStats, idle_sources
 from shield.ai.audit import InvestigationAudit
 from shield.response.jobs import ResponseJobStore, TransitionError
 from shield.agent.log_export import ExportConfig, LogExporter
 from shield.agent.problems import ProblemReporter, detect_problems, problem_to_alert, resolved_message
-from shield.agent.store import (DatabaseUnavailableError, GraphIngestError, IncidentLinkError,
+from shield.agent.store import (PREMIGRATION_PENDING_KEY, DatabaseUnavailableError, GraphIngestError, IncidentLinkError,
                                 PublicationIndeterminateError, Store, StoreLockTimeout, default_db_path)
 from shield.agent import storage_health
 from shield.agent.storage_health import PersistenceGovernor, StorageMonitor
@@ -346,6 +347,32 @@ UNSUPPRESSIBLE_RULE_PREFIXES = ("SHIELD_STORAGE_", "SHIELD_EVENT_PERSISTENCE_", 
 # Exit status when the database is busy/unavailable at start (EX_TEMPFAIL): systemd
 # restarts within its StartLimit; nothing is renamed or quarantined.
 EXIT_DATABASE_UNAVAILABLE = 75
+_IMPORTED_MONOTONIC = time.monotonic()
+
+
+def agent_started_monotonic(proc_stat: str = "/proc/self/stat") -> float:
+    """Task 082-C-R2: when THIS process started, on the `time.monotonic()` scale - systemd's
+    TimeoutStartSec counts from the start of the process, not from when Python got to the
+    database. From the kernel's start time (clock ticks since boot) against CLOCK_BOOTTIME;
+    if that cannot be read, the module import time (later, so less conservative: reported)."""
+    try:
+        with open(proc_stat, encoding="ascii") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+        started_since_boot = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        age = time.clock_gettime(time.CLOCK_BOOTTIME) - started_since_boot
+    except (OSError, ValueError, IndexError, AttributeError):
+        return _IMPORTED_MONOTONIC
+    if not math.isfinite(age) or age < 0 or age > 3600:
+        return _IMPORTED_MONOTONIC
+    return min(_IMPORTED_MONOTONIC, time.monotonic() - age)
+
+
+def startup_storage_deadline() -> float:
+    """The absolute end of the shared start-up storage budget (`store.STARTUP_STORAGE_BUDGET_S`,
+    provisional 240 s) measured from the agent's process start."""
+    from shield.agent.store import startup_storage_budget_seconds
+
+    return agent_started_monotonic() + startup_storage_budget_seconds()
 
 
 def _persistence_error_kind(exc: BaseException) -> str:
@@ -801,15 +828,141 @@ async def heartbeat_loop(store: Store, event_bus: Bus, alert_bus: Bus,
 MAINTENANCE_SLOW_PASS_S = 15.0
 MAINTENANCE_INTERVAL_S = 6 * 3600
 MAINTENANCE_BUSY_INTERVAL_S = 60
-INTEGRITY_CHECK_INTERVAL_S = 86400
+# Task 082-C: after a backup that was not published, the next attempt waits this long
+# (the maintenance loop may come back every minute while it drains).
+BACKUP_RETRY_INTERVAL_S = MAINTENANCE_INTERVAL_S
+BACKUP_FAILURE_ALERT_AFTER = 3
+BACKUP_IDLE_MAX_EVENTS_PER_S = 5.0
+# Task 082-C alert families, built under the Task 081 storage prefix: SHIELD_STORAGE_* is
+# unsuppressible (UNSUPPRESSIBLE_RULE_PREFIXES) and declared intentional for reports by
+# prefix (`scenarios.INTENTIONAL_UNKNOWN_PREFIXES`), like SHIELD_STORAGE_{WAL|DISK}_{LEVEL}.
+BACKUP_ALERT_KINDS = ("INTEGRITY_FAILED", "INTERRUPT_UNRESPONSIVE", "SKIPPED", "FAILING")
+RECOVERY_ALERT_KINDS = ("QUARANTINE_BUDGET_EXCEEDED", "RECOVERY_LIMITED")
 
 
-def backup_keep_count() -> int:
-    """Số bản sao lưu tự động giữ lại cho mỗi loại (SHIELD_BACKUP_KEEP, mặc định 3)."""
+def storage_rule_id(kind: str) -> str:
+    """`SHIELD_STORAGE_BACKUP_<kind>` / `SHIELD_STORAGE_<kind>` for the 082-C families."""
+    if kind in BACKUP_ALERT_KINDS:
+        return f"SHIELD_STORAGE_BACKUP_{kind}"
+    if kind in RECOVERY_ALERT_KINDS:
+        return f"SHIELD_STORAGE_{kind}"
+    raise ValueError(kind)
+BACKUP_HEALTH_STATE = {
+    "published": "healthy", "indeterminate": "unknown",
+    # Task 082-C-R2F: durable but not registered (in time): a copy exists, not a verified one.
+    "published_unregistered": "degraded", "published_late_registration": "degraded",
+    "skipped_low_space": "degraded", "skipped_budget": "degraded", "skipped_busy": "degraded",
+}
+
+
+async def run_backup(store: Store, family: str) -> dict:
+    """One bounded backup off the event loop. Cancellation (shutdown) interrupts the copy:
+    the worker returns within the grace period, it is never waited on indefinitely."""
     try:
-        return max(1, int(os.environ.get("SHIELD_BACKUP_KEEP", "3")))
-    except ValueError:
-        return 3
+        return await asyncio.to_thread(store.create_backup, family)
+    except asyncio.CancelledError:
+        store.cancel_backups()
+        raise
+
+
+# The running agent's alert bus, for backup outcomes raised from an IPC command (which
+# has no bus of its own). Set once by `main_async`.
+BACKUP_ALERT_SINK: dict[str, Bus | None] = {"bus": None}
+
+
+async def publish_backup_outcome(store: Store, alert_bus: Bus | None, outcome: dict) -> None:
+    """Health, log and alerts for one backup attempt (design §2.4). Never claims a backup
+    or a verified database that was not published and verified."""
+    status = outcome.get("status", "failed_io")
+    report = outcome.get("report") or {}
+    copy = report.get("copy") or {}
+    logger.log(logging.INFO if status == "published" else logging.WARNING, event(
+        "backup_attempt", family=outcome.get("family"), status=status, path=outcome.get("path"),
+        detail=(outcome.get("detail") or "")[:300] or None, took_s=copy.get("took_s"),
+        wal_peak_mb=(copy.get("wal_peak_bytes") or 0) / 2**20, estimate_mb=(report.get("estimate_bytes") or 0) / 2**20,
+        free_mb=(report.get("free_bytes") or 0) / 2**20, reserve_mb=(report.get("reserve_bytes") or 0) / 2**20,
+        pruned=len(report.get("pruned") or []) + len((outcome.get("retention") or {}).get("deletions") or []),
+        consecutive_failures=outcome.get("consecutive_failures")))
+    state = BACKUP_HEALTH_STATE.get(status, "failed")
+    detail = json.dumps({k: outcome.get(k) for k in ("family", "status", "path", "detail")}, default=str)[:1000]
+    _best_effort("last_backup_health", store.set_system_health, "last_backup",
+                 float(store.get_baseline("database_last_backup") or 0), "unix_ts", state, detail)
+    retention = outcome.get("retention")
+    if retention:
+        _best_effort("backup_storage_health", store.set_system_health, "backup_storage",
+                     retention.get("managed_bytes", 0), "bytes",
+                     "healthy" if retention.get("budget_ok", True) and not retention.get("unresolved")
+                     else "degraded",
+                     json.dumps({"budget_ok": retention.get("budget_ok"), "unmanaged": retention.get("unmanaged"),
+                                 "unresolved": retention.get("unresolved"),
+                                 "deleted": [d.get("name") for d in retention.get("deletions") or []]},
+                                default=str)[:1000])
+    previous = store.get_baseline("last_backup_status") or ""
+    store.set_baseline("last_backup_status", status)
+    alert: Alert | None = None
+    if status == "failed_integrity":
+        # SHIELD_STORAGE_* rule ids are unsuppressible (UNSUPPRESSIBLE_RULE_PREFIXES).
+        alert = Alert(
+            now(), storage_rule_id("INTEGRITY_FAILED"), "critical",
+            "Shield backup copy failed its integrity check",
+            f"A completed copy of the database failed PRAGMA integrity_check and was NOT published; it "
+            f"was kept as evidence ({outcome.get('quarantined')}). The live database was not scanned "
+            f"or modified. Verify the disk and the database offline. Detail: {outcome.get('detail')}",
+            str(store.path), evidence={"observed": True, "notify_always": True, **{
+                k: outcome.get(k) for k in ("status", "detail", "quarantined", "path")}},
+            playbook=["snapshot_state"])
+    elif status == "failed_corrupt_source":
+        # SQLite itself reported corruption while reading the LIVE database: proven
+        # classification, recorded for the deep check at the next start (Task 081 U2).
+        _best_effort("corruption_marker", store.mark_corruption_suspected, outcome.get("detail") or status)
+        alert = Alert(now(), "SHIELD_DATABASE_INTEGRITY_FAILED", "critical",
+                      "SQLite reported corruption while copying the Shield database",
+                      f"{outcome.get('detail')}. A deep check runs at the next start.", str(store.path),
+                      evidence={"observed": True, "notify_always": True, "status": status,
+                                "detail": outcome.get("detail")}, playbook=["snapshot_state"])
+    elif status == "interrupt_unresponsive":
+        alert = Alert(now(), storage_rule_id("INTERRUPT_UNRESPONSIVE"), "critical",
+                      "Shield backup could not be stopped at its limit",
+                      "The copy did not return within the grace period after it was interrupted, so its "
+                      "read snapshot may still pin the WAL. Automatic backups are disabled until the "
+                      f"agent restarts. Detail: {outcome.get('detail')}", str(store.path),
+                      evidence={"observed": True, "notify_always": True, "status": status},
+                      playbook=["snapshot_state"])
+    elif status in ("skipped_low_space", "skipped_budget") and previous != status:
+        alert = Alert(now(), storage_rule_id("SKIPPED"), "warning", "Shield backup skipped",
+                      f"No backup was made ({status}): {outcome.get('detail')}. Existing backups and "
+                      "quarantined evidence were kept.", str(store.path),
+                      evidence={"observed": True, "notify_always": True, "status": status},
+                      playbook=["snapshot_state"])
+    elif (outcome.get("consecutive_failures") or 0) == BACKUP_FAILURE_ALERT_AFTER:
+        alert = Alert(now(), storage_rule_id("FAILING"), "warning",
+                      f"Shield backup failed {BACKUP_FAILURE_ALERT_AFTER} times in a row",
+                      f"Last outcome {status}: {outcome.get('detail')}. The newest valid backup is kept.",
+                      str(store.path), evidence={"observed": True, "notify_always": True, "status": status},
+                      playbook=["snapshot_state"])
+    if alert is None:
+        return
+    bus = alert_bus or BACKUP_ALERT_SINK["bus"]
+    if bus is not None:
+        await bus.publish(alert)
+    else:
+        # No bus (not running inside the agent loop): persist it, never drop it.
+        logger.critical(event("backup_alert_without_bus", rule=alert.rule_id, title=alert.title))
+        _best_effort("backup_alert_persist", store.insert_alert, alert)
+
+
+def publish_quarantine_health(store: Store) -> dict | None:
+    """`quarantine_storage` health: actual bytes vs the 4,096 MB budget. Nothing is deleted."""
+    try:
+        quarantine = store.quarantine_status()
+    except OSError as exc:
+        logger.warning(event("quarantine_unmeasured", reason=repr(exc)[:200]))
+        return None
+    _best_effort("quarantine_health", store.set_system_health, "quarantine_storage",
+                 quarantine["bytes"], "bytes", "degraded" if quarantine["over_budget"] else "healthy",
+                 json.dumps({"budget_bytes": quarantine["budget_bytes"], "over_budget": quarantine["over_budget"],
+                             "files": [f["path"] for f in quarantine["files"]][:20]}, default=str)[:1000])
+    return quarantine
 
 
 def _storage_alert(store: Store, transition: dict, monitor: StorageMonitor) -> Alert:
@@ -882,6 +1035,38 @@ def publish_storage_reclamation(store: Store, reclamation: dict | None = None) -
                  pending, "bytes_pending", state, json.dumps(detail, default=str))
 
 
+def recovery_policy_alerts(store: Store) -> list[Alert]:
+    """Start-up alerts for Task 082-C storage policy (P-05/P-06): a recovery whose salvage or
+    restore was NOT attempted, and a quarantine over its budget. Nothing is deleted."""
+    alerts: list[Alert] = []
+    recovery = store.recovery or {}
+    skipped = recovery.get("salvage_skipped") or recovery.get("restore_skipped")
+    if skipped:
+        budget = "quarantine budget" in str(skipped)
+        alerts.append(Alert(
+            now(), storage_rule_id("QUARANTINE_BUDGET_EXCEEDED" if budget else "RECOVERY_LIMITED"),
+            "critical", "Shield database recovery was limited by storage policy",
+            f"The corrupt database was preserved at {recovery.get('quarantined_path')} (renamed, never "
+            f"deleted). Recovery outcome: {recovery.get('outcome')}. Not attempted: {skipped}. Quarantined "
+            "evidence is never deleted automatically; free space or review the quarantine with the "
+            "operator runbook.", str(store.path),
+            evidence={"observed": True, "notify_always": True, **{
+                k: recovery.get(k) for k in ("outcome", "quarantined_path", "salvage_skipped",
+                                             "restore_skipped", "quarantine", "auto_vacuum_mode")}},
+            playbook=["snapshot_state"]))
+    quarantine = publish_quarantine_health(store)
+    if quarantine and quarantine["over_budget"] and not skipped:
+        alerts.append(Alert(
+            now(), storage_rule_id("QUARANTINE_BUDGET_EXCEEDED"), "critical", "Shield quarantine is over its budget",
+            f"{quarantine['bytes']} bytes of quarantined database evidence exceed the "
+            f"{quarantine['budget_bytes']}-byte budget. Nothing is deleted automatically; new salvage or "
+            "restore copies are refused until it is reviewed (operator runbook).", str(store.path),
+            evidence={"observed": True, "notify_always": True, "bytes": quarantine["bytes"],
+                      "budget_bytes": quarantine["budget_bytes"]},
+            playbook=["snapshot_state"]))
+    return alerts
+
+
 async def storage_watch_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor,
                              governor: PersistenceGovernor, interval_s: float = 60.0) -> None:
     """Measure WAL and disk every minute; alert only on transitions (Task 081, U7)."""
@@ -923,10 +1108,117 @@ async def storage_watch_loop(store: Store, alert_bus: Bus, monitor: StorageMonit
         await asyncio.sleep(interval_s)
 
 
-async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor | None = None) -> None:
+# Task 082-C-R2: bursts are measured over the agent's existing short rate window - the
+# 5 s `LiveStats.rate()` the UI shows as events/s - against the SAME provisional threshold.
+BACKUP_IDLE_BURST_WINDOW_S = 5
+# Wall and monotonic time may drift apart by this much between two evaluations before the
+# per-second history (keyed by wall-clock seconds) is no longer trusted.
+BACKUP_IDLE_CLOCK_TOLERANCE_S = 2.0
+
+
+class BackupIdleObserver:
+    """P-11 "only when the system is idle" for the SCHEDULED daily backup (Task 082-C-R2).
+
+    Activity is the agent's own ingestion count per second (`LiveStats.series`). R1 divided
+    the events of the last 60 s by 60 even when far less had been observed, so a start-up
+    burst read as idle. Now:
+
+    * the rate is divided by the time actually OBSERVED (at least 1 s, at most 60 s), and
+      every 5-second span of the history is checked too, so a short intense burst is active;
+    * idle requires a complete 60-second observation - before that the state is UNKNOWN,
+      unless the activity seen so far already exceeds the threshold (active);
+    * after any active verdict, idleness needs a further 60 s (cool-down);
+    * observation time is measured with the monotonic clock; when the wall clock (which keys
+      the LiveStats history) jumps relative to it, the history before the jump is discarded
+      and the observation starts again (UNKNOWN);
+    * a missing or invalid statistics object or timestamp is UNKNOWN.
+
+    UNKNOWN and active both postpone; nothing here is a new threshold (5 events/s and 60 s
+    are the R1 values, 5 s is the UI's own short window)."""
+
+    def __init__(self, live: LiveStats, *, monotonic=time.monotonic) -> None:
+        self.live = live
+        self._monotonic = monotonic
+        self.last_active: float | None = None
+        self._start(self._wall(), preexisting=True)
+
+    def _wall(self) -> float:
+        return float(getattr(self.live, "_clock", time.time)())
+
+    def _start(self, wall: float, *, preexisting: bool) -> None:
+        self.mono_origin, self.wall_origin = self._monotonic(), wall
+        started = getattr(self.live, "started_ts", None)
+        # Observation the statistics already held when this observer was created (wall
+        # clock, checked when used); after a clock jump, none: the history is discarded.
+        self.prior_s = (wall - started) if preexisting and isinstance(started, (int, float)) else 0.0
+        self.valid_from = started if preexisting and isinstance(started, (int, float)) else wall
+
+    def state(self, threshold: float) -> tuple[bool | None, str, dict]:
+        mono = self._monotonic()
+        try:
+            wall = self._wall()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None, "idle state unknown (ingestion clock unreadable)", {}
+        started = getattr(self.live, "started_ts", None)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (wall, started, self.valid_from)):
+            return None, "idle state unknown (missing or invalid ingestion timestamps)", {}
+        drift = (wall - self.wall_origin) - (mono - self.mono_origin)
+        if abs(drift) > BACKUP_IDLE_CLOCK_TOLERANCE_S or self.prior_s < -BACKUP_IDLE_CLOCK_TOLERANCE_S:
+            self._start(wall, preexisting=False)
+            return None, (f"idle state unknown (wall clock moved {drift:+.1f} s against the monotonic "
+                          "clock; observation restarted)"), {"clock_drift_s": round(drift, 3)}
+        observed = max(0.0, self.prior_s) + (mono - self.mono_origin)
+        series = self.live.series(RATE_WINDOW_S)
+        now_second = int(wall)
+        counts = [c for offset, c in zip(range(len(series) - 1, -1, -1), series, strict=True)
+                  if now_second - offset >= int(self.valid_from)]
+        if len(series) != RATE_WINDOW_S or any((not isinstance(c, int)) or c < 0 for c in counts):
+            return None, "idle state unknown (invalid ingestion history)", {}
+        window = min(float(RATE_WINDOW_S), max(1.0, observed))
+        rate = sum(counts) / window
+        span = BACKUP_IDLE_BURST_WINDOW_S
+        burst_events = max((sum(counts[i:i + span]) for i in range(max(1, len(counts) - span + 1))), default=0)
+        burst = burst_events / min(float(span), max(1.0, observed))
+        info = {"observed_s": round(observed, 3), "window_s": round(window, 3), "events": sum(counts),
+                "rate": round(rate, 3), "burst_rate": round(burst, 3), "threshold": threshold}
+        if rate > threshold or burst > threshold:
+            self.last_active = mono
+            which = (f"{rate:.2f} events/s over {window:.0f} s observed" if rate > threshold else
+                     f"burst of {burst:.2f} events/s within {span} s")
+            return False, f"active ingestion: {which} > {threshold:g}", info
+        if self.last_active is not None and mono - self.last_active < RATE_WINDOW_S:
+            return False, (f"cooling down after active ingestion {mono - self.last_active:.0f} s ago "
+                           f"(needs {RATE_WINDOW_S} s)"), info
+        if observed < RATE_WINDOW_S:
+            return None, (f"idle state unknown (observed {observed:.1f} s of the {RATE_WINDOW_S} s window; "
+                          f"{rate:.2f} events/s so far)"), info
+        return True, f"idle: {rate:.2f} events/s over {RATE_WINDOW_S} s (peak {burst:.2f}) <= {threshold:g}", info
+
+
+def backup_idle_state(live: LiveStats | None,
+                      observer: BackupIdleObserver | None = None) -> tuple[bool | None, str]:
+    """(idle, detail) for the scheduled daily backup; see `BackupIdleObserver`. Idle = the
+    ingestion rate is at most SHIELD_BACKUP_IDLE_MAX_EVENTS_PER_S (provisional 5) over a
+    complete observation. No statistics (None) = unknown = postpone. Without a long-lived
+    `observer` the observation is what `live` itself has seen (its own start time)."""
+    if live is None:
+        return None, "idle state unknown (no ingestion statistics)"
+    try:
+        threshold = float(os.environ.get("SHIELD_BACKUP_IDLE_MAX_EVENTS_PER_S", BACKUP_IDLE_MAX_EVENTS_PER_S))
+    except ValueError:
+        threshold = BACKUP_IDLE_MAX_EVENTS_PER_S
+    if observer is None or observer.live is not live:
+        observer = BackupIdleObserver(live)
+    idle, detail, _info = observer.state(threshold)
+    return idle, detail
+
+
+async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor | None = None,
+                           live: LiveStats | None = None) -> None:
     """Retention, integrity, and daily backup without pruning forensic evidence."""
     policy = RetentionPolicy.from_env()
     pass_number = 0
+    idle_observer: BackupIdleObserver | None = None      # Task 082-C-R2: one per loop
     while True:
         pass_number += 1
         pass_started = time.monotonic()
@@ -950,10 +1242,11 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                 maximum_bytes=policy.pcap_max_bytes,
             )
             steps["pcap_prune"] = time.monotonic() - step_started
-            # integrity_check đọc TOÀN BỘ file (~19 giây trên 2,5 GB, cache
-            # nóng). Trước đây nó chạy ở MỌI lượt — kể cả các lượt "còn việc"
-            # cách nhau một phút — và trên kết nối chung, tức giữ khoá mà ping
-            # watchdog cần. Giờ: kết nối đọc riêng, tối đa một lần mỗi ngày.
+            # Kiểm tra toàn vẹn đọc TOÀN BỘ file (~19 giây trên 2,5 GB, cache
+            # nóng). Trước đây nó chạy ở MỌI lượt, trên kết nối chung; Task 081
+            # dời nó sang kết nối riêng, mỗi ngày một lần. Task 082-C bỏ hẳn lượt
+            # đọc database ĐANG CHẠY: kiểm tra chạy trên bản sao lưu đã chép xong
+            # (xem bước sao lưu bên dưới).
             if result.get("size_cap_stalled"):
                 stall = result.get("size_cap_stall_detail") or {}
                 if stall.get("reason") == "no_eligible_telemetry":
@@ -996,65 +1289,41 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                     "the data they might protect is paused until this is resolved.",
                     str(store.path), evidence={"observed": True, **(result.get("retention_unverifiable") or {})},
                     playbook=["snapshot_state"]))
-            # Task 081 (P-09): the daily live integrity read and the daily backup are
-            # the remaining LONG readers. At WAL warning or above (or WAL unknown)
-            # they are postponed - a long reader is exactly what pins the WAL.
-            # (Verification on a backup copy replaces this in Task 082/083.)
+            # Task 082-C (design §2, §5): no scheduled full read of the LIVE database any
+            # more. The daily backup is the only long reader; it is bounded (deadline, WAL
+            # ceiling, free-space reserve, shutdown) and `integrity_check` runs on its
+            # COMPLETED copy. `database_integrity` comes from verified copies only.
+            # At WAL warning or above (or WAL unknown) the backup is postponed (P-09).
             defer = monitor is not None and monitor.defer_expensive_reads
             wal_level_text = monitor.wal.level if monitor is not None else "unknown"
-            last_integrity = float(store.get_baseline("database_last_integrity_check") or 0)
-            if defer and time.time() - last_integrity >= INTEGRITY_CHECK_INTERVAL_S:
-                steps["integrity_deferred"] = 0.0
-                store.set_system_health("database_integrity", -1, "boolean", "unknown",
-                                        f"postponed: WAL level {wal_level_text}")
-            elif time.time() - last_integrity >= INTEGRITY_CHECK_INTERVAL_S:
-                step_started = time.monotonic()
-                status, integrity_message = await asyncio.to_thread(store.integrity_status, quick=False)
-                steps["integrity_check"] = time.monotonic() - step_started
-                integrity_ok = status == "ok"
-                if status in ("ok", "corrupt"):
-                    store.set_baseline("database_last_integrity_check", str(time.time()))
-                # busy / unavailable / full are NOT corruption: report UNKNOWN, retry next pass.
-                store.set_system_health(
-                    "database_integrity", 1 if integrity_ok else (0 if status == "corrupt" else -1), "boolean",
-                    "healthy" if integrity_ok else ("failed" if status == "corrupt" else "unknown"),
-                    integrity_message,
-                )
-                if status == "corrupt":
-                    _best_effort("corruption_marker", store.mark_corruption_suspected, integrity_message)
-                    await alert_bus.publish(Alert(
-                        now(), "SHIELD_DATABASE_INTEGRITY_FAILED", "critical",
-                        "Shield database integrity check failed", integrity_message,
-                        str(store.path), evidence={"observed": True, "database": str(store.path),
-                                                   "integrity_result": integrity_message},
-                        playbook=["snapshot_state"],
-                    ))
             automatic_backup = store.get_baseline("automatic_backup_enabled") != "0"
             last_backup = float(store.get_baseline("database_last_backup") or 0)
-            if automatic_backup and defer and time.time() - last_backup >= 86400:
+            last_attempt = float(store.get_baseline("database_last_backup_attempt") or 0)
+            backup_due = (time.time() - last_backup >= 86400
+                          and time.time() - last_attempt >= BACKUP_RETRY_INTERVAL_S)
+            if live is not None and (idle_observer is None or idle_observer.live is not live):
+                idle_observer = BackupIdleObserver(live)
+            idle, idle_detail = backup_idle_state(live, idle_observer)
+            if automatic_backup and defer and backup_due:
                 steps["backup_deferred"] = 0.0
                 store.set_system_health("last_backup", last_backup, "unix_ts", "degraded",
                                         f"daily backup postponed: WAL level {wal_level_text}")
-            elif automatic_backup and time.time() - last_backup >= 86400:
-                backup_path = store.path.parent / "backups" / f"shield-{int(time.time())}.db"
+            elif automatic_backup and backup_due and not idle:
+                # Task 082-C-R1 (P-11): due and low WAL, but not idle (or unknown): postponed;
+                # no attempt is recorded, so the next eligible pass tries again.
+                steps["backup_deferred"] = 0.0
+                store.set_system_health("last_backup", last_backup, "unix_ts", "degraded",
+                                        f"daily backup postponed: {idle_detail}")
+            elif automatic_backup and backup_due:
                 step_started = time.monotonic()
-                await asyncio.to_thread(store.backup_database, backup_path)
+                store.set_baseline("database_last_backup_attempt", str(time.time()))
+                outcome = await run_backup(store, "daily")
                 steps["backup"] = time.monotonic() - step_started
-                logger.info(event("backup_written", path=str(backup_path),
-                                  size_mb=backup_path.stat().st_size / 2**20,
-                                  took_s=steps["backup"]))
-                # Dọn SAU khi chép xong: dọn trước thì luôn còn keep+1 bản (đo
-                # được trên máy thật: 4 bản với SHIELD_BACKUP_KEEP=3), và nếu
-                # lượt chép hỏng thì ta đã xoá mất một bản tốt trước khi có bản
-                # thay thế.
-                pruned = await asyncio.to_thread(store.prune_backups, backup_keep_count())
-                if pruned["deleted"] or pruned["temporary_deleted"]:
-                    logger.info(event("backups_pruned", deleted=pruned["deleted"],
-                                      temporary_removed=pruned["temporary_deleted"],
-                                      freed_mb=pruned["freed_bytes"] / 2**20,
-                                      keep=backup_keep_count()))
-                store.set_baseline("database_last_backup", str(time.time()))
-                store.set_system_health("last_backup", time.time(), "unix_ts", "healthy", str(backup_path))
+                await publish_backup_outcome(store, alert_bus, outcome)
+            integrity_state, integrity_detail, integrity_value = store.integrity_health()
+            store.set_system_health("database_integrity", integrity_value, "boolean",
+                                    integrity_state, integrity_detail)
+            publish_quarantine_health(store)
             checkpoint_path = Path(os.environ.get("SHIELD_FORENSIC_CHECKPOINT", str(store.path) + ".checkpoint.json"))
             # Task 081-R1 (P2-02): the checkpoint result is recorded truthfully. An
             # indeterminate publication (directory fsync failed after rename) or a
@@ -1101,6 +1370,13 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                 "draining" if result.get("more_work") else "healthy",
                 json.dumps(result, default=str)[:1000])
             backlog = bool(result.get("more_work"))
+            # P-04: the current schema-step pre-migration copy is protected until a
+            # healthy maintenance pass on the migrated database - this one.
+            pending_copy = store.get_baseline(PREMIGRATION_PENDING_KEY)
+            if pending_copy:
+                store.set_baseline(PREMIGRATION_PENDING_KEY, "")
+                store.add_audit_log("premigration_backup_released", {"backup": pending_copy},
+                                    "healthy post-migration maintenance pass completed")
         except Exception as exc:
             # Tranh khoá WAL là chuyện BÌNH THƯỜNG khi giao diện đang đọc, và
             # nó phải là một lượt hỏng CÓ GIỚI HẠN chứ không phải một lần dừng
@@ -2580,22 +2856,28 @@ async def handle_command(
         })
 
     elif cmd == "backup_now":
+        # Task 082-C: a manual backup obeys exactly the same bounds, budget and reserve
+        # as the daily one (own family, keep 3, inside the global budget).
         try:
-            backup_path = store.path.parent / "backups" / f"shield-manual-{int(time.time())}.db"
-            await asyncio.to_thread(store.backup_database, backup_path)
-            completed = time.time()
-            store.set_baseline("database_last_backup", str(completed))
-            store.set_system_health("last_backup", completed, "unix_ts", "healthy", str(backup_path))
-            store.add_audit_log("backup_database", {"principal": principal}, f"OK: {backup_path}")
+            backup_outcome = await run_backup(store, "manual")
+        except (OSError, ValueError) as exc:
+            backup_outcome = {"family": "manual", "status": "failed_io", "detail": repr(exc)}
+        await publish_backup_outcome(store, None, backup_outcome)
+        ok = backup_outcome.get("status") == "published"
+        store.add_audit_log("backup_database", {"principal": principal},
+                            f"{'OK' if ok else 'FAILED'} ({backup_outcome.get('status')}): "
+                            f"{backup_outcome.get('path') if ok else backup_outcome.get('detail')}")
+        if ok:
             await ipc.send_to(client_id, "backup_status", {
                 "request_id": request_id,
                 "enabled": store.get_baseline("automatic_backup_enabled") != "0",
-                "last_backup": completed, "path": str(backup_path), "ok": True,
+                "last_backup": float(store.get_baseline("database_last_backup") or 0),
+                "path": backup_outcome.get("path"), "ok": True,
             })
-        except (OSError, ValueError) as exc:
-            store.add_audit_log("backup_database", {"principal": principal}, f"FAILED: {exc}")
+        else:
             await ipc.send_to(client_id, "backup_status", {
-                "request_id": request_id, "ok": False, "error": str(exc),
+                "request_id": request_id, "ok": False, "status": backup_outcome.get("status"),
+                "error": f"{backup_outcome.get('status')}: {backup_outcome.get('detail')}",
                 "enabled": store.get_baseline("automatic_backup_enabled") != "0",
             })
 
@@ -3933,7 +4215,9 @@ async def main_async(args: argparse.Namespace) -> None:
         logger.critical(event("corruption_marker_found", path=str(Store.corruption_marker_path(db_path)),
                               action="deep integrity check before opening"))
     try:
-        store = Store(db_path, recover_corrupt=True, allow_migration=True, defer_integrity=not deep_check)
+        # Task 082-C-R2: one shared start-up storage budget from the process start.
+        store = Store(db_path, recover_corrupt=True, allow_migration=True, defer_integrity=not deep_check,
+                      startup_deadline=startup_storage_deadline())
     except DatabaseUnavailableError as exc:
         logger.critical(event("database_unavailable_at_start", kind=exc.kind, reason=str(exc)[:500]))
         raise SystemExit(EXIT_DATABASE_UNAVAILABLE) from exc
@@ -4246,6 +4530,11 @@ async def main_async(args: argparse.Namespace) -> None:
         # luôn kèm việc cần làm — một chỗ duy nhất quyết định câu chữ.
         for problem in detect_problems(recovery=store.recovery):
             await alert_bus.publish(problem_to_alert(problem))
+    # Task 082-C: storage-policy alerts (recovery limited by budget/reserve; quarantine
+    # over budget) and the alert sink for backups started from IPC commands.
+    BACKUP_ALERT_SINK["bus"] = alert_bus
+    for policy_alert in recovery_policy_alerts(store):
+        await alert_bus.publish(policy_alert)
     for startup_alert in startup_alerts:
         await alert_bus.publish(startup_alert)
 
@@ -4276,7 +4565,7 @@ async def main_async(args: argparse.Namespace) -> None:
         asyncio.create_task(evasion_loop(store, ipc, own_iface)),
         # Tarpit phòng thủ — cũng không mở cổng nào cho tới khi tự bật.
         asyncio.create_task(tarpit_loop(store, ipc, alert_bus, tarpit_manager)),
-        asyncio.create_task(maintenance_loop(store, alert_bus, storage_monitor)),
+        asyncio.create_task(maintenance_loop(store, alert_bus, storage_monitor, live)),
         # Task 081 (U7): WAL / disk levels every minute, alerts on transitions only.
         asyncio.create_task(storage_watch_loop(store, alert_bus, storage_monitor, persistence_governor)),
         asyncio.create_task(heartbeat_loop(store, event_bus, alert_bus)),
@@ -4382,6 +4671,9 @@ async def main_async(args: argparse.Namespace) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
+        # Task 082-C: a running backup copy is interrupted now (bounded by its grace
+        # period) and no new one starts; nothing waits on it indefinitely.
+        store.cancel_backups()
         if enrichment_runner is not None:
             # Huỷ AN TOÀN: job đang chạy quay về `pending`, không để lại
             # `running` mồ côi chặn hàng đợi tới lần khởi động sau.

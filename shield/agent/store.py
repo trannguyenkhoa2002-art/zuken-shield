@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import math
 import os
 import stat
 import hashlib
@@ -20,13 +21,16 @@ import logging
 import re
 import sqlite3
 import secrets
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from shield.agent import backup as backup_mod
 from shield.agent import storage_health
+from shield.agent.backup import BackupError, BackupLimits
 from shield.common import sdnotify, sqlite_errors
 from shield.common.diaglog import LockSnapshot, RateLimiter, TrackedRLock, event
 from shield.common.models import Alert, Event
@@ -135,6 +139,24 @@ RECLAIM_LOCK_WAIT_S = 0.25
 # normally waits 5 s for another connection's write lock, while holding the process
 # lock; a vacuum call must not, so a busy writer ends the pass after this long.
 RECLAIM_BUSY_TIMEOUT_MS = 50
+# Task 082-C: name of the pre-migration copy kept until a healthy post-migration pass.
+PREMIGRATION_PENDING_KEY = "premigration_backup_pending"
+# Task 082-C-R1: recovery record and deadline.
+RECOVERY_MARKER_SUFFIX = ".recovery-pending.json"
+RECOVERY_MAX_SECONDS_DEFAULT = 240.0
+# Task 082-C-R2: ONE shared start-up budget for the expensive start-up storage work
+# (pre-migration backup, recovery salvage/restore, migration, schema completion). Coordinator
+# provisional decision: 240 s inside systemd's TimeoutStartSec=300, the rest left for other
+# start-up stages and readiness; sufficiency is measured in Task 082-D/E2.
+STARTUP_STORAGE_BUDGET_S = 240.0
+# Task 082-C-R3: set once a backup verification record has existed in `backups/`, so that a
+# later MISSING record (deleted, lost) is not mistaken for a legitimately absent first one.
+MANIFEST_ESTABLISHED_KEY = "backup_manifest_established"
+# Attempt outcomes in which a backup file exists or may exist, but the attempt did NOT meet
+# the completion contract. Only `published` is a successful attempt.
+INCOMPLETE_PUBLICATION_STATUSES = ("indeterminate", "published_unregistered", "published_late_registration")
+# A database is "verified" only by a copy that passed integrity_check within this window.
+VERIFIED_COPY_MAX_AGE_S = 48 * 3600
 
 SCHEMA_VERSION = 11
 CONFIG_SCHEMA_VERSION = 1
@@ -189,11 +211,30 @@ class PublicationIndeterminateError(OSError):
     found. Callers must not treat this as a verified durable write, and must not
     delete the possibly-published file. The underlying error is `__cause__`."""
 
-    def __init__(self, path: Path, cause: OSError) -> None:
-        super().__init__(cause.errno, f"publication of {path} is indeterminate: directory fsync "
-                                      f"failed after rename ({cause.strerror or cause})")
+    def __init__(self, path: Path, cause: OSError, *, reason: str | None = None) -> None:
+        # Task 082-C-R2: also raised for a backup published by its worker whose durability
+        # was not confirmed before the operation's deadline (`reason`).
+        detail = reason or f"directory fsync failed after rename ({cause.strerror or cause})"
+        super().__init__(cause.errno, f"publication of {path} is indeterminate: {detail}")
         self.path = path
         self.published = True
+
+
+class PublicationUnregisteredError(OSError):
+    """Task 082-C-R2F: the backup file was published AND confirmed durable before the
+    deadline, but its verification record (the identity that makes it a verified, managed
+    backup) completed late (`published_late_registration`) or not at all
+    (`published_unregistered`). Not a successful backup: reported degraded; the file is
+    kept, and an unregistered one stays unresolved and protected (pending record)."""
+
+    def __init__(self, path: Path, status: str, detail: str) -> None:
+        super().__init__(errno.ETIMEDOUT if status == "published_late_registration" else errno.EIO,
+                         f"backup {path} {status}: {detail}")
+        self.path = path
+        self.status = status
+        self.detail = detail
+        self.published = True
+        self.durable = True
 
 
 def _open_dir_component(parent_fd: int, name: str) -> int:
@@ -732,6 +773,62 @@ CREATE INDEX IF NOT EXISTS idx_events_source_ts ON events(source, ts);
 """ + GRAPH_INDEXES + CALIBRATION_INDEXES + RESPONSE_INDEXES + AI_AUDIT_INDEXES + KNOWLEDGE_INDEXES + GRAY_INDEXES
 
 
+def _lexists(dfd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _lsize(dfd: int, name: str) -> int:
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
+def _lstat(dfd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _watchdog_ping() -> None:
+    """Long start-up recovery keeps the systemd watchdog fed from the supervising parent
+    (the worker has no notify socket, and NotifyAccess=main would refuse it anyway)."""
+    sdnotify.notify("WATCHDOG=1")
+
+
+def startup_storage_budget_seconds() -> float:
+    """The shared start-up storage budget (Task 082-C-R2). SHIELD_STARTUP_STORAGE_BUDGET_SECONDS
+    may only LOWER it (never above 240 s, so it cannot outgrow TimeoutStartSec=300)."""
+    try:
+        value = float(os.environ.get("SHIELD_STARTUP_STORAGE_BUDGET_SECONDS", STARTUP_STORAGE_BUDGET_S))
+    except ValueError:
+        return STARTUP_STORAGE_BUDGET_S
+    return min(STARTUP_STORAGE_BUDGET_S, max(1.0, value)) if math.isfinite(value) else STARTUP_STORAGE_BUDGET_S
+
+
+def startup_cleanup_margin(limits: BackupLimits) -> float:
+    """Time kept back from the shared budget so a worker stopped at its deadline can still be
+    cancelled (grace), killed and reaped (grace) and its temporary files removed."""
+    return 2 * limits.grace_seconds + 1.0
+
+
+def recovery_max_seconds() -> float:
+    """SHIELD_RECOVERY_MAX_SECONDS: one deadline for salvage plus restore at start-up
+    (Task 082-C-R1). Provisional 240 s: inside systemd's TimeoutStartSec=300 with room for
+    the rest of start-up; the value is for Task 082-D qualification and approval."""
+    try:
+        value = float(os.environ.get("SHIELD_RECOVERY_MAX_SECONDS", RECOVERY_MAX_SECONDS_DEFAULT))
+    except ValueError:
+        return RECOVERY_MAX_SECONDS_DEFAULT
+    return min(86400.0, max(1.0, value))
+
+
 def _describe_path(path: Path) -> str:
     """`drwx------ root:root` — dùng trong thông báo lỗi về quyền."""
     import grp
@@ -946,7 +1043,11 @@ class Store:
                  # start-up. Every ordinary `Store(path)` - agent, UI, Guardian,
                  # CLI - now only reads the header and schema. A deep check at
                  # open must be requested explicitly and is meant for OFFLINE files.
-                 defer_integrity: bool = True) -> None:
+                 defer_integrity: bool = True,
+                 # Task 082-C-R2: absolute `time.monotonic()` end of the shared start-up
+                 # storage budget, set by the agent from its own process start. Without it,
+                 # a Store that may migrate or recover starts the budget at construction.
+                 startup_deadline: float | None = None) -> None:
         """`recover_corrupt=True` là chế độ của agent nền (mục B3 kế hoạch 1.1).
 
         Mặc định vẫn là TỪ CHỐI mở DB hỏng và giữ nguyên file — công cụ dòng
@@ -958,9 +1059,38 @@ class Store:
         self._audit_key = os.environ.get("SHIELD_AUDIT_HMAC_KEY", "").encode()
         self._health_touch: dict[str, float] = {}
         self.recovery: dict | None = None
+        # Task 082-C: backups are serialised per Store, cancellable at shutdown, and
+        # disabled after an interrupt that did not return (its reader may still be held).
+        self._backup_lock = threading.Lock()
+        self._backup_cancel = threading.Event()
+        self._backup_disabled: str | None = None
+        self._stuck_workers: list = []          # Task 082-C-R1: unreaped workers are KEPT
+        # Task 082-C-R2: backups published without a timely durability confirmation.
+        self._indeterminate_publications: dict[str, tuple[int, int]] = {}
+        self._opened_at = time.time()
+        self.last_backup_report: dict[str, Any] = {}
+        self.last_recovery_workers: list[dict[str, Any]] = []
+        if startup_deadline is None and (recover_corrupt or allow_migration):
+            startup_deadline = time.monotonic() + startup_storage_budget_seconds()
+        self.startup_deadline = startup_deadline
+        self.startup_storage: dict[str, Any] = {
+            "budget_s": startup_storage_budget_seconds(), "operations": [],
+            "remaining_at_open_s": (round(startup_deadline - time.monotonic(), 3)
+                                    if startup_deadline is not None else None)}
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        existed = self._database_has_content(self.path)
-        if not existed:
+        if os.path.lexists(self.recovery_marker_path(self.path)):
+            # Task 082-C-R1: an earlier start began a corruption recovery and did not
+            # finish it. Checked BEFORE anything opens the path (that would create a new
+            # empty database where the recovery has to publish). Only the agent resumes it.
+            if not recover_corrupt:
+                raise DatabaseUnavailableError(
+                    f"a database recovery is pending for {self.path} "
+                    f"({self.recovery_marker_path(self.path).name}); only the Shield agent resumes it")
+            self.recovery = self._resume_recovery()
+            existed = False
+        else:
+            existed = self._database_has_content(self.path)
+        if not existed and self.recovery is None:
             # Task 082-B-R1: an empty main file next to a non-empty WAL / rollback
             # journal is not "new": it is a database whose state is unknown. Refused
             # before SQLite opens it (opening could replay or reset the sidecar).
@@ -1036,17 +1166,57 @@ class Store:
             # mình: một database CHƯA tồn tại thì không có ai để đua, và trả về
             # sớm ở đó sẽ để lại một file rỗng không có bảng nào.
             return
+        premigration_copy: str | None = None
         if existed and previous_version < SCHEMA_VERSION:
             reusable = self._fresh_pre_upgrade_backup(previous_version)
             if reusable is not None:
                 logger.info("Dùng lại bản sao lưu trước nâng cấp %s làm bản sao lưu trước "
                             "migration v%d (database không đổi kể từ lúc chép)",
                             reusable, previous_version)
+                premigration_copy = reusable.name
             else:
-                self.backup_database(
-                    self.path.parent / "backups" /
-                    f"shield-pre-migration-v{previous_version}-{int(time.time())}.db"
-                )
+                # Task 082-C: the same bounded, verified, budgeted copy as every other
+                # backup. No audit record can be written before the migration, so no
+                # pre-migration file is pruned here. A copy that cannot be made safely
+                # stops the start (typed, exit 75) BEFORE the schema changes.
+                # Task 082-C-R2: it draws on the SHARED start-up budget (its own
+                # SHIELD_BACKUP_MAX_SECONDS is only a ceiling); without time for it the
+                # start stops here - a mandatory backup is never skipped.
+                limits = BackupLimits.from_env()
+                not_after = self._startup_operation_deadline("pre_migration_backup", limits)
+                try:
+                    if not_after is None:
+                        raise BackupError("aborted_deadline", "the shared start-up storage budget is exhausted; "
+                                                              "the copy was not started")
+                    premigration_copy = self.backup_database(
+                        self.path.parent / "backups" /
+                        f"shield-pre-migration-v{previous_version}-{int(time.time())}.db",
+                        limits=limits, prune=True, allow_premigration_prune=False, not_after=not_after,
+                        manifest_expected=self._manifest_expected_at_start()).name
+                except BackupError as exc:
+                    self.conn.close()
+                    raise DatabaseUnavailableError(
+                        f"pre-migration backup of {self.path} was not made ({exc.outcome}: {exc.detail}); "
+                        "the schema was NOT changed") from exc
+                except (PublicationIndeterminateError, PublicationUnregisteredError) as exc:
+                    # Kept (never deleted), but not a confirmed, registered copy: no migration.
+                    self.conn.close()
+                    raise DatabaseUnavailableError(
+                        f"pre-migration backup of {self.path} is not confirmed ({exc}); the possibly "
+                        "published copy is kept; the schema was NOT changed") from exc
+                self._startup_storage_record("pre_migration_backup", "completed")
+        if (existed and previous_version < SCHEMA_VERSION) or self.recovery:
+            # Task 082-C-R2: the migration / the recovered database's schema completion is
+            # not started once the shared budget is spent. Nothing has changed yet: the
+            # pre-migration copy and the recovery record (resumed at the next start) stay.
+            if self.startup_deadline is not None and time.monotonic() >= self.startup_deadline:
+                self.conn.close()
+                what = ("the recovery stays pending (record kept)" if self.recovery else
+                        "the schema was NOT changed")
+                raise DatabaseUnavailableError(
+                    f"the shared start-up storage budget ({self.startup_storage['budget_s']:g} s) is "
+                    f"exhausted before the {'recovered database schema' if self.recovery else 'migration'} "
+                    f"step for {self.path}; {what}")
         if new_file:
             # Task 082-B-R1: a failure while creating the schema of a NEW database is a
             # typed start-up failure (agent: exit 75). DDL commits statement by statement,
@@ -1064,9 +1234,16 @@ class Store:
                     kind=sqlite_errors.UNAVAILABLE if kind == sqlite_errors.CORRUPT else kind) from exc
         else:
             self._create_schema()
+        if premigration_copy is not None:
+            # Kept (never pruned) until a healthy post-migration maintenance pass (P-04).
+            self.set_baseline(PREMIGRATION_PENDING_KEY, premigration_copy)
+            self._note_manifest_state(self.last_backup_report)
         self._backfill_device_identities()
         self._fix_group_permissions()
         if self.recovery:
+            self.recovery["auto_vacuum_mode"] = self.auto_vacuum_mode
+            # Task 082-C-R1: the schema is complete - only now is the recovery finished.
+            self._delete_recovery_record()
             self.set_baseline("recovered_from_corruption_ts", str(self.recovery["ts"]))
             self.set_baseline("recovered_from_corruption_detail", json.dumps(self.recovery))
 
@@ -1203,21 +1380,15 @@ class Store:
             return None
         return backup
 
-    @staticmethod
-    def _row_total(conn: sqlite3.Connection) -> int:
-        """Tổng số dòng mọi bảng — thước đo thô để so bản nào giữ được nhiều hơn."""
-        total = 0
-        for (name,) in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall():
-            quoted = '"' + name.replace('"', '""') + '"'
-            try:
-                total += conn.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
-            except sqlite3.DatabaseError:
-                continue
-        return total
+    # Task 082-C-R1: the salvage/restore helpers run inside the supervised recovery worker
+    # and therefore live in `shield.agent.backup`; these names are kept as aliases.
+    _row_total = staticmethod(backup_mod.row_total)
+    _salvage_schema = staticmethod(backup_mod.salvage_schema)
+    _salvage_bounds = staticmethod(backup_mod.salvage_bounds)
+    _salvage_table = staticmethod(backup_mod.salvage_table)
 
-    def _restore_from_backup(self, rescued: int, quarantined: Path) -> Path | None:
+    def _restore_from_backup(self, rescued: int, quarantined_name: str, root_fd: int,
+                             outcome: dict[str, Any], deadline: float) -> Path | None:
         """Lấy bản sao lưu mới nhất còn lành lặn nếu nó giữ được nhiều hơn.
 
         Duyệt từ mới tới cũ và kiểm tra integrity từng bản: một bản sao lưu
@@ -1225,172 +1396,80 @@ class Store:
         được gì.
 
         Phần đã cứu được KHÔNG bị vứt — nó được giữ cạnh bản hỏng dưới đuôi
-        `.salvaged.<ts>`, vì nó chứa những dòng mới hơn bản sao lưu.
+        `.salvaged`, vì nó chứa những dòng mới hơn bản sao lưu.
+
+        Task 082-C/R1: every candidate check and the copy run in a supervised worker
+        under the recovery deadline (killed at the deadline, reserve re-checked while
+        copying). The copy goes to a temporary name; the salvaged database is moved to
+        `.salvaged` and the copy to the live path only with no-replace renames. A restore
+        that cannot finish leaves the salvaged database live and is reported
+        (`restore_skipped`). The restored database keeps the backup's own auto_vacuum
+        mode (a NONE backup is never converted or presented as fresh).
         """
-        backups = self.path.parent / "backups"
-        if not backups.is_dir():
+        try:
+            bfd = _open_trusted_directory(self.state_root, self.state_root / "backups", create=False)
+        except FileNotFoundError:
             return None
-        candidates = sorted(
-            (item for item in backups.glob("*.db") if item.is_file() and not item.is_symlink()),
-            key=lambda item: item.stat().st_mtime, reverse=True,
-        )
-        for candidate in candidates:
-            try:
-                probe = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
-                probe.text_factory = lambda raw: raw.decode("utf-8", "replace")
+        except (UnsafePathError, OSError) as exc:
+            outcome["restore_skipped"] = f"backup directory not usable: {exc!r}"
+            return None
+        lock_fd = None
+        try:
+            lock_fd = backup_mod.acquire_directory_lock(bfd)
+            if lock_fd is None:
+                outcome["restore_skipped"] = "backup directory lock held by another operation"
+                return None
+            candidates = []
+            for name in os.listdir(bfd):
+                st = os.stat(name, dir_fd=bfd, follow_symlinks=False)
+                if name.endswith(".db") and stat.S_ISREG(st.st_mode):
+                    candidates.append((st.st_mtime, name, st.st_size))
+            limits = BackupLimits.from_env()
+            for _mtime, name, size in sorted(candidates, reverse=True):
+                inspect, proc = self._recovery_worker(
+                    {"op": "inspect", "src_dirfd": bfd, "src_name": name}, (bfd, lock_fd), deadline, limits)
+                if inspect.outcome != "completed":
+                    outcome["restore_skipped"] = f"{name}: {inspect.outcome}: {inspect.detail}"
+                    return None
+                found: dict[str, Any] = next((m for m in inspect.messages if m.get("phase") == "inspected"), {})
+                if not found.get("ok"):
+                    continue
+                if int(found.get("rows") or 0) <= rescued:
+                    # Bản cứu được đã bằng hoặc hơn — không lùi về bản cũ.
+                    return None
+                refusal = self._new_bytes_refusal(size, root_fd)
+                if refusal:
+                    outcome["restore_skipped"] = f"{name}: {refusal}"
+                    return None
+                temp, tfd = self._create_recovery_temp(root_fd, "restore")
                 try:
-                    if probe.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                        continue
-                    if self._row_total(probe) <= rescued:
-                        # Bản cứu được đã bằng hoặc hơn — không lùi về bản cũ.
+                    copy, proc = self._recovery_worker(
+                        {"op": "restore_copy", "src_dirfd": bfd, "src_name": name, "dst_dirfd": root_fd,
+                         "dst_name": temp}, (bfd, root_fd, lock_fd), deadline, limits,
+                        reserve_fd=root_fd, reserve_phases=("restoring",))
+                    if copy.outcome != "completed":
+                        outcome["restore_skipped"] = f"{name}: {copy.outcome}: {copy.detail}"
+                        self._remove_recovery_temp(root_fd, temp, tfd)
                         return None
-                    salvaged_copy = Path(str(quarantined) + ".salvaged")
+                    salvaged = backup_mod.rename_noreplace_unique(
+                        root_fd, self.path.name, root_fd, quarantined_name + ".salvaged")
                     try:
-                        os.replace(self.path, salvaged_copy)
-                    except OSError:
-                        pass
-                    target = sqlite3.connect(self.path)
-                    try:
-                        probe.backup(target)
-                    finally:
-                        target.close()
+                        backup_mod.rename_noreplace(root_fd, temp, root_fd, self.path.name)
+                    except OSError as exc:
+                        raise DatabaseUnavailableError(
+                            f"recovery could not publish the restored copy ({exc!r}): the salvaged database is "
+                            f"at {self.state_root / salvaged}, the restored copy at {self.state_root / temp}; "
+                            "nothing was deleted (operator runbook)") from exc
+                    os.fsync(root_fd)
+                    outcome["salvaged_path"] = str(self.state_root / salvaged)
+                    outcome["restored_auto_vacuum"] = found.get("auto_vacuum")
+                    return self.state_root / "backups" / name
                 finally:
-                    probe.close()
-            except (sqlite3.DatabaseError, UnicodeDecodeError, ValueError):
-                continue
-            return candidate
-        return None
-
-    @staticmethod
-    def _salvage_schema(source: sqlite3.Connection, fresh: sqlite3.Connection) -> list[str]:
-        """Dựng lại bảng/index đọc được từ sqlite_master, trả về tên các bảng."""
-        tables: list[str] = []
-        rows = source.execute(
-            "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL"
-        ).fetchall()
-        for kind, name, sql in rows:
-            if name.startswith("sqlite_"):
-                continue
-            try:
-                fresh.execute(sql)
-            except sqlite3.DatabaseError:
-                continue
-            if kind == "table":
-                tables.append(name)
-        fresh.commit()
-        return tables
-
-    @staticmethod
-    def _salvage_bounds(
-        source: sqlite3.Connection, table: str, quoted: str
-    ) -> tuple[int, int] | None:
-        """Biên rowid của một bảng, KHÔNG được quét toàn bảng để lấy.
-
-        `SELECT min(rowid), max(rowid)` quét hết b-tree nên chỉ cần một trang
-        hỏng là cả câu đổ — và khi đó ta lại tưởng bảng không có rowid rồi bỏ
-        qua, dù các dải rowid khác vẫn đọc được bình thường. Đó là lý do một
-        lần thử phục hồi cứu đúng 2 dòng trên 5000.
-        """
-        try:
-            bounds = source.execute(
-                f"SELECT min(rowid), max(rowid) FROM {quoted}"
-            ).fetchone()
-            if bounds and bounds[0] is not None:
-                return int(bounds[0]), int(bounds[1])
+                    os.close(tfd)
             return None
-        except sqlite3.DatabaseError:
-            pass
-        # Bảng AUTOINCREMENT ghi rowid lớn nhất vào sqlite_sequence — một dòng,
-        # không phải quét bảng.
-        try:
-            row = source.execute(
-                "SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)
-            ).fetchone()
-            if row and row[0] is not None:
-                return 1, int(row[0])
-        except sqlite3.DatabaseError:
-            pass
-        # Cuối cùng: dò biên trên bằng cách nhân đôi. Lỗi đọc KHÔNG được coi là
-        # "hết dữ liệu" — trang hỏng nằm giữa hai dải còn tốt là chuyện thường.
-        high, empty_streak = 4096, 0
-        for _ in range(40):
-            try:
-                found = source.execute(
-                    f"SELECT 1 FROM {quoted} WHERE rowid BETWEEN ? AND ? LIMIT 1",
-                    (high // 2 + 1, high),
-                ).fetchone()
-                empty_streak = 0 if found else empty_streak + 1
-            except sqlite3.DatabaseError:
-                empty_streak = 0
-            if empty_streak >= 3:
-                return 1, high
-            high *= 2
-        return 1, high
-
-    @staticmethod
-    def _salvage_table(
-        source: sqlite3.Connection, fresh: sqlite3.Connection, table: str,
-        chunk: int = 2000,
-    ) -> tuple[int, int]:
-        """Chép một bảng, bỏ qua đúng những dòng nằm trên trang hỏng.
-
-        Trả về (số dòng cứu được, số dòng mất). Tên bảng lấy từ sqlite_master
-        của chính file này nên không phải dữ liệu người ngoài đưa vào; vẫn bọc
-        trong dấu nháy kép để tên có ký tự lạ không làm hỏng câu lệnh.
-        """
-        quoted = '"' + table.replace('"', '""') + '"'
-        try:
-            columns = [row[1] for row in source.execute(f"PRAGMA table_info({quoted})")]
-        except sqlite3.DatabaseError:
-            return 0, 0
-        if not columns:
-            return 0, 0
-        placeholders = ", ".join("?" for _ in columns)
-        insert = f"INSERT OR IGNORE INTO {quoted} VALUES ({placeholders})"
-        bounds = Store._salvage_bounds(source, table, quoted)
-        if bounds is None:
-            # Bảng WITHOUT ROWID hoặc không đọc nổi biên: thử đọc cả bảng một lần.
-            try:
-                rows = source.execute(f"SELECT * FROM {quoted}").fetchall()
-            except sqlite3.DatabaseError:
-                return 0, 0
-            fresh.executemany(insert, rows)
-            fresh.commit()
-            return len(rows), 0
-
-        rescued = lost = 0
-        pending = [bounds]
-        while pending:
-            low, high = pending.pop()
-            if high - low + 1 > chunk:
-                middle = (low + high) // 2
-                pending.append((middle + 1, high))
-                pending.append((low, middle))
-                continue
-            try:
-                rows = source.execute(
-                    f"SELECT * FROM {quoted} WHERE rowid BETWEEN ? AND ?", (low, high)
-                ).fetchall()
-            except sqlite3.DatabaseError:
-                if low == high:
-                    lost += 1          # đúng một dòng nằm trên trang hỏng
-                else:
-                    middle = (low + high) // 2
-                    pending.append((middle + 1, high))
-                    pending.append((low, middle))
-                continue
-            try:
-                fresh.executemany(insert, rows)
-                # Commit theo từng khối: nếu bước sau chết, phần đã cứu vẫn còn.
-                fresh.commit()
-                rescued += len(rows)
-                # Cứu một DB lớn mất hàng chục giây, trong khi WatchdogSec=90.
-                # Không ping ở đây thì systemd giết agent GIỮA LÚC đang cứu dữ
-                # liệu. No-op khi không chạy dưới systemd.
-                sdnotify.notify("WATCHDOG=1")
-            except sqlite3.DatabaseError:
-                lost += len(rows)
-        return rescued, lost
+        finally:
+            backup_mod.release_directory_lock(lock_fd)
+            os.close(bfd)
 
     def _migrate_schema(self) -> None:
         """Small additive migrations for databases created by older Shield versions."""
@@ -1539,6 +1618,10 @@ class Store:
         )
         self.conn.commit()
 
+    @staticmethod
+    def recovery_marker_path(db_path: Path) -> Path:
+        return Path(str(db_path) + RECOVERY_MARKER_SUFFIX)
+
     def _recover_corrupt_database(self, reason: str) -> dict:
         """Dời DB hỏng sang một bên, cứu được gì thì cứu, rồi chạy tiếp.
 
@@ -1550,70 +1633,351 @@ class Store:
            giám sát hoàn toàn, tệ hơn nhiều so với mất vài ngày lịch sử.
         3. Việc phục hồi phải nhìn thấy được, không được im lặng. Mốc thời
            gian ghi vào `baseline`, và agent phát alert từ đó.
+
+        Task 082-C (design §4, P-05/P-06) and R1:
+        * free space below the reserve -> STOP before anything changes (exit 75);
+        * a RECOVERY RECORD (`<db>.recovery-pending.json`, private writer) lists the planned
+          renames with the inode of each file BEFORE any rename. The renames (main file,
+          then sidecars) are separate, non-atomic operations, each a no-replace rename;
+          a failure part-way reports exactly what moved and what did not, deletes nothing,
+          and the next agent start resumes from the record (identity-checked, idempotent);
+        * salvage and restore write NEW bytes: only within the quarantine budget and the
+          reserve, in supervised workers under the recovery deadline, into temporary files
+          published with no-replace renames. A salvage that cannot finish leaves the record
+          (recovery pending: the next start retries); nothing incomplete is published;
+        * otherwise the path is left empty and the standard verified fresh initialisation
+          creates the replacement. The record is removed only once the schema is complete.
         """
         ts = time.time()
-        quarantined = self.path.with_suffix(self.path.suffix + f".corrupt.{int(ts)}")
-        self.path.rename(quarantined)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(str(self.path) + suffix)
-            if sidecar.exists():
-                sidecar.rename(Path(str(quarantined) + suffix))
-
-        # Cứu dữ liệu theo từng bảng, chia khối theo rowid.
-        #
-        # Bản trước dùng iterdump() và mất TRẮNG dữ liệu: iterdump là generator,
-        # khi chạm trang hỏng thì lỗi bật ra từ chính vòng lặp chứ không phải từ
-        # câu execute, nên try/except bên trong không đỡ được — generator chết
-        # hẳn, không nối lại được. Tệ hơn, lỗi nhảy qua commit() nên mọi thứ đã
-        # ghi bị rollback sạch, trong khi bộ đếm vẫn báo "cứu được N".
-        #
-        # Hỏng do đĩa thường khu trú ở vài trang. Chia khối rồi chia đôi khối
-        # lỗi cho phép bỏ đúng phần hỏng và giữ lại phần còn lại.
-        rescued, failed = 0, 0
-        fresh = sqlite3.connect(self.path)
+        root_fd = self._open_state_root_for_recovery()
         try:
-            source = sqlite3.connect(f"file:{quarantined}?mode=ro", uri=True)
-            # Đọc text CHỊU ĐƯỢC byte hỏng. Mặc định sqlite3 giải mã UTF-8
-            # nghiêm ngặt và ném UnicodeDecodeError — một lỗi KHÔNG phải
-            # DatabaseError, nên nó thoát khỏi mọi except ở đây và giết cả lượt
-            # phục hồi. Nghĩa là: database hỏng đúng kiểu hay gặp nhất (byte
-            # rác trong vùng text) là database duy nhất không cứu được.
-            source.text_factory = lambda raw: raw.decode("utf-8", "replace")
-            try:
-                tables = self._salvage_schema(source, fresh)
-                for table in tables:
-                    got, lost = self._salvage_table(source, fresh, table)
-                    rescued += got
-                    failed += lost
-            finally:
-                source.close()
-        except (sqlite3.DatabaseError, UnicodeDecodeError, ValueError):
-            # File hỏng tới mức không đọc nổi cả sqlite_master.
-            failed += 1
+            vfs = os.fstatvfs(root_fd)
+            free, total = vfs.f_bavail * vfs.f_frsize, vfs.f_blocks * vfs.f_frsize
+            reserve = storage_health.backup_reserve_bytes(total)
+            if reserve is None or free < reserve:
+                raise DatabaseUnavailableError(
+                    f"corrupt database {self.path} left in place: free space {free} B is below the "
+                    f"reserve {reserve} B, so no replacement database is created", sqlite_errors.FULL)
+            base = f"{self.path.name}.corrupt.{int(ts)}"
+            index = 0
+            while any(_lexists(root_fd, (base if not index else f"{base}-{index}") + sfx)
+                      for sfx in ("", "-wal", "-shm")):
+                index += 1                     # planning only; every rename below is no-replace
+            base = base if not index else f"{base}-{index}"
+            moves = []
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    st = os.stat(self.path.name + suffix, dir_fd=root_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                moves.append({"from": self.path.name + suffix, "to": base + suffix,
+                              "dev": st.st_dev, "ino": st.st_ino})
+            record = {"version": 1, "ts": ts, "reason": reason, "quarantined": base, "moves": moves,
+                      "phase": "renaming", "live": None}
+            self._write_recovery_record(record)
+            self._apply_quarantine_moves(root_fd, record)
+            return self._complete_recovery(root_fd, record)
         finally:
-            try:
-                fresh.commit()
-            except sqlite3.DatabaseError:
-                pass
-            fresh.close()
+            os.close(root_fd)
 
+    def _resume_recovery(self) -> dict:
+        """Continue a recovery recorded by an earlier start (Task 082-C-R1)."""
+        root_fd = self._open_state_root_for_recovery()
+        try:
+            record = self._read_recovery_record(root_fd)
+            logger.critical(event("recovery_resumed", phase=record.get("phase"),
+                                  quarantined=record.get("quarantined")))
+            self._apply_quarantine_moves(root_fd, record)
+            return self._complete_recovery(root_fd, record)
+        finally:
+            os.close(root_fd)
+
+    def _open_state_root_for_recovery(self) -> int:
+        try:
+            return _open_trusted_directory(self.state_root, self.state_root, create=False)
+        except (UnsafePathError, OSError) as exc:
+            raise DatabaseUnavailableError(
+                f"corrupt database {self.path} could not be preserved safely ({exc!r}); "
+                "nothing was renamed or deleted") from exc
+
+    def _write_recovery_record(self, record: dict) -> None:
+        try:
+            _write_private_file(self.recovery_marker_path(self.path),
+                                json.dumps(record, sort_keys=True).encode("utf-8"), root=self.state_root)
+        except OSError as exc:
+            raise DatabaseUnavailableError(
+                f"recovery state for {self.path} could not be recorded durably ({exc!r}); "
+                f"phase {record.get('phase')}; nothing further was changed") from exc
+
+    def _read_recovery_record(self, root_fd: int) -> dict:
+        name = self.recovery_marker_path(self.path).name
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+        except OSError as exc:
+            raise DatabaseUnavailableError(f"recovery record {name} unreadable: {exc!r}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()) or st.st_size > 1 << 20:
+                raise DatabaseUnavailableError(f"recovery record {name} is not a private regular file")
+            data = b""
+            while chunk := os.read(fd, 65536):
+                data += chunk
+        finally:
+            os.close(fd)
+        try:
+            record = json.loads(data.decode("utf-8"))
+            assert isinstance(record, dict) and isinstance(record.get("moves"), list)
+            return record
+        except (ValueError, AssertionError) as exc:
+            raise DatabaseUnavailableError(f"recovery record {name} is not valid; nothing was changed "
+                                           "(operator runbook)") from exc
+
+    def _delete_recovery_record(self) -> None:
+        try:
+            os.unlink(self.recovery_marker_path(self.path))
+        except FileNotFoundError:
+            pass
+
+    def _apply_quarantine_moves(self, root_fd: int, record: dict) -> None:
+        """Perform the recorded renames that are still pending; idempotent and identity-checked.
+
+        A move is done when its destination holds the recorded inode; pending when its source
+        still holds the recorded inode and the destination is free.
+        Anything else, or a failing rename, stops with an exact account of what moved."""
+        moved: list[str] = []
+        problem = None
+        for move in record["moves"]:
+            identity = (move["dev"], move["ino"])
+            src = _lstat(root_fd, move["from"])
+            dst = _lstat(root_fd, move["to"])
+            if dst is not None and (dst.st_dev, dst.st_ino) == identity:
+                # Done. The source NAME may hold a newer file by now (the published salvage
+                # or restore at the live path); `_complete_recovery` checks that identity.
+                moved.append(move["from"])
+                continue
+            if src is not None and (src.st_dev, src.st_ino) == identity and dst is None:
+                try:
+                    backup_mod.rename_noreplace(root_fd, move["from"], root_fd, move["to"])
+                except OSError as exc:
+                    problem = f"{move['from']} -> {move['to']}: {exc!r}"
+                    break
+                moved.append(move["from"])
+                continue
+            problem = f"{move['from']} / {move['to']}: neither the recorded file nor its preserved copy"
+            break
+        try:
+            os.fsync(root_fd)
+        except OSError:
+            pass
+        if problem is not None:
+            not_moved = [m["from"] for m in record["moves"] if m["from"] not in moved]
+            raise DatabaseUnavailableError(
+                f"corrupt database {self.path} could not be preserved by rename "
+                f"({'partially: ' if moved else ''}moved {moved or 'nothing'}; NOT moved {not_moved}; {problem}). "
+                f"Nothing was deleted or overwritten. The recovery record "
+                f"{self.recovery_marker_path(self.path).name} lets the next agent start resume "
+                "(identity-checked), or see the operator runbook.", sqlite_errors.UNAVAILABLE)
+        if record.get("phase") == "renaming":
+            record["phase"] = "renamed"
+            self._write_recovery_record(record)
+
+    def _manifest_expected_at_start(self) -> bool:
+        """The established-record flag of an existing (pre-migration) database; a schema too
+        old to have baselines, or an unreadable one, means unknown -> not expected (legacy)."""
+        try:
+            row = self.conn.execute("SELECT value FROM baseline WHERE key=?", (MANIFEST_ESTABLISHED_KEY,)).fetchone()
+        except sqlite3.Error:
+            return False
+        return bool(row) and str(row[0]) == "1"
+
+    def _startup_operation_deadline(self, operation: str, limits: BackupLimits,
+                                    ceiling_s: float | None = None) -> float | None:
+        """Task 082-C-R2: the absolute deadline of one start-up storage operation - its own
+        ceiling (`ceiling_s`, else `limits.max_seconds`) capped by the SHARED start-up budget
+        minus the cleanup margin. None: no time is left; the operation must not start."""
+        now = time.monotonic()
+        own = now + (limits.max_seconds if ceiling_s is None else ceiling_s)
+        if self.startup_deadline is None:
+            deadline = own
+        else:
+            deadline = min(own, self.startup_deadline - startup_cleanup_margin(limits))
+        offered = round(deadline - now, 3)
+        self.startup_storage["operations"].append(
+            {"operation": operation, "offered_s": offered, "ceiling_s": round(own - now, 3),
+             "shared_remaining_s": (round(self.startup_deadline - now, 3)
+                                    if self.startup_deadline is not None else None),
+             "status": "started" if offered > 0 else "refused_no_budget"})
+        return deadline if offered > 0 else None
+
+    def _startup_storage_record(self, operation: str, status: str) -> None:
+        for entry in reversed(self.startup_storage["operations"]):
+            if entry["operation"] == operation:
+                entry["status"] = status
+                if self.startup_deadline is not None:
+                    entry["shared_remaining_after_s"] = round(self.startup_deadline - time.monotonic(), 3)
+                return
+
+    def _complete_recovery(self, root_fd: int, record: dict) -> dict:
+        limits = BackupLimits.from_env()
+        # Task 082-C-R2: salvage and restore share ONE deadline (R1), now also capped by the
+        # shared start-up budget; with no time left nothing starts and the record is kept.
+        budgeted = self._startup_operation_deadline("recovery", limits, recovery_max_seconds())
+        if budgeted is None:
+            raise DatabaseUnavailableError(
+                f"recovery pending: the shared start-up storage budget is exhausted before salvage/restore "
+                f"of {self.path}; the corrupt original stays quarantined and the next agent start retries")
+        deadline = budgeted
+        quarantined_name = str(record["quarantined"])
+        outcome: dict[str, Any] = {"salvage_skipped": None, "restore_skipped": None}
+        rescued, failed = int(record.get("rescued") or 0), int(record.get("lost") or 0)
+        live = _lstat(root_fd, self.path.name)
+        if live is not None:
+            if record.get("live") != [live.st_dev, live.st_ino]:
+                raise DatabaseUnavailableError(
+                    f"a file appeared at {self.path} while a recovery is pending (record phase "
+                    f"{record.get('phase')}); nothing was changed - operator runbook")
+        else:
+            projected = sum(_lsize(root_fd, quarantined_name + sfx) for sfx in ("", "-wal"))
+            refusal = self._new_bytes_refusal(projected, root_fd)
+            if refusal:
+                # No salvage, no restore: the path stays empty, so the caller's standard
+                # verified fresh initialisation creates the replacement. Final decision.
+                outcome["salvage_skipped"] = refusal
+                self._delete_recovery_record()
+                return self._recovery_info(record, rescued, failed, None, outcome)
+            rescued, failed = self._salvage_bounded(root_fd, quarantined_name, deadline, limits, record)
         # Dùng bản sao lưu khi nó chứa NHIỀU hơn số dòng cứu được. Hai trường
         # hợp thường gặp: hỏng trúng trang schema (SQLite không đọc nổi
         # sqlite_master thì không prepare được câu lệnh nào — đường SQL hết
         # cách), và hỏng nát b-tree khiến chỉ còn vài dòng lẻ. Bỏ trắng lịch sử
         # trong khi một bản sao lưu lành lặn nằm ngay thư mục bên cạnh là điều
         # không có lý do gì để xảy ra.
-        restored_from = self._restore_from_backup(rescued, quarantined)
-
+        restored_from = self._restore_from_backup(rescued, quarantined_name, root_fd, outcome, deadline)
+        live = _lstat(root_fd, self.path.name)
+        if live is not None:
+            record.update(phase="restored" if restored_from else record.get("phase"),
+                          live=[live.st_dev, live.st_ino])
+            self._write_recovery_record(record)
         os.chmod(self.path, 0o660)
+        self._startup_storage_record("recovery", "restored" if restored_from else
+                                     "salvaged" + ("; restore skipped" if outcome.get("restore_skipped") else ""))
+        return self._recovery_info(record, rescued, failed, restored_from, outcome)
+
+    def _recovery_info(self, record: dict, rescued: int, failed: int, restored_from: Path | None,
+                       outcome: dict[str, Any]) -> dict:
+        quarantine = self.quarantine_status()
         return {
-            "ts": ts,
-            "reason": reason,
-            "quarantined_path": str(quarantined),
+            "ts": record["ts"],
+            "reason": record.get("reason"),
+            "quarantined_path": str(self.state_root / str(record["quarantined"])),
             "rows_recovered": rescued,
             "rows_lost": failed,
             "restored_from_backup": str(restored_from) if restored_from else None,
+            "outcome": ("restored_from_backup" if restored_from else
+                        "fresh_empty" if outcome.get("salvage_skipped") else "salvaged"),
+            **outcome,
+            "quarantine": {k: quarantine[k] for k in ("bytes", "budget_bytes", "over_budget")},
         }
+
+    def _create_recovery_temp(self, root_fd: int, kind: str) -> tuple[str, int]:
+        name = f".{self.path.name}.{kind}.{secrets.token_hex(8)}"
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=root_fd)
+        return name, fd
+
+    def _remove_recovery_temp(self, root_fd: int, name: str, fd: int) -> None:
+        """Our own temporary (created O_EXCL, its worker reaped): removed with its SQLite
+        sidecars, each only if it is a regular file - never followed."""
+        if backup_mod.same_file(root_fd, name, fd):
+            os.unlink(name, dir_fd=root_fd)
+        for suffix in ("-wal", "-shm", "-journal"):
+            st = _lstat(root_fd, name + suffix)
+            if st is not None and stat.S_ISREG(st.st_mode):
+                os.unlink(name + suffix, dir_fd=root_fd)
+
+    def _recovery_worker(self, spec: dict, pass_fds: tuple, deadline: float, limits: BackupLimits, *,
+                         reserve_fd: int | None = None, reserve_phases: tuple[str, ...] = ()) -> tuple[Any, Any]:
+        """A supervised recovery worker; pings the systemd watchdog while it runs. Task
+        082-C-R2: none is started once its (budget-capped) deadline has already passed."""
+        if deadline <= time.monotonic():
+            skipped = backup_mod.WorkerResult(outcome="aborted_deadline", reaped=True, process_gone=True,
+                                              detail=f"not started: the deadline (shared start-up budget) has "
+                                                     f"passed before {spec['op']}")
+            self.last_recovery_workers.append({"op": spec["op"], "outcome": skipped.outcome, "pid": None,
+                                               "took_s": 0.0, "killed": False, "reaped": True,
+                                               "cancel_to_exit_s": None, "not_started": True})
+            return skipped, None
+        reserve = 0
+        free_bytes = None
+        if reserve_fd is not None:
+            vfs = os.fstatvfs(reserve_fd)
+            reserve = storage_health.backup_reserve_bytes(vfs.f_blocks * vfs.f_frsize) or 0
+
+            def free_bytes() -> int | None:
+                try:
+                    st = os.fstatvfs(reserve_fd)
+                except OSError:
+                    return None
+                return st.f_bavail * st.f_frsize
+        result, proc = backup_mod.run_worker(
+            spec, pass_fds=pass_fds, deadline=deadline, cancel=self._backup_cancel,
+            grace_seconds=limits.grace_seconds, poll_seconds=limits.poll_seconds,
+            free_bytes=free_bytes, reserve_bytes=reserve, reserve_phases=reserve_phases,
+            reserve_check_seconds=limits.reserve_check_seconds, on_tick=_watchdog_ping)
+        self.last_recovery_workers.append({"op": spec["op"], "outcome": result.outcome, "pid": result.pid,
+                                           "took_s": result.took_s, "killed": result.killed,
+                                           "reaped": result.reaped, "cancel_to_exit_s": result.cancel_to_exit_s})
+        if result.outcome == "worker_unkillable":
+            self._stuck_workers.append(proc)
+            raise DatabaseUnavailableError(
+                f"recovery worker {result.pid} ({spec['op']}) could not be stopped: {result.detail}; "
+                "the recovery record is kept for the next start")
+        return result, proc
+
+    def _salvage_bounded(self, root_fd: int, quarantined_name: str, deadline: float, limits: BackupLimits,
+                         record: dict) -> tuple[int, int]:
+        """Salvage into a temporary verified INCREMENTAL database in a supervised worker, then
+        publish it at the live path with a no-replace rename. Anything short of a complete
+        salvage leaves the recovery record (pending) and publishes nothing."""
+        temp, tfd = self._create_recovery_temp(root_fd, "salvage")
+        try:
+            result, _proc = self._recovery_worker(
+                {"op": "salvage", "src_dirfd": root_fd, "src_name": quarantined_name, "dst_dirfd": root_fd,
+                 "dst_name": temp}, (root_fd,), deadline, limits,
+                reserve_fd=root_fd, reserve_phases=("salvaging",))
+            if result.outcome != "completed":
+                self._remove_recovery_temp(root_fd, temp, tfd)
+                raise DatabaseUnavailableError(
+                    f"recovery pending: salvage {result.outcome} ({result.detail}); the corrupt original is "
+                    f"preserved at {self.state_root / quarantined_name}; nothing incomplete was published; the "
+                    f"next agent start retries (record {self.recovery_marker_path(self.path).name})")
+            done: dict[str, Any] = next((m for m in result.messages if m.get("phase") == "salvaged"), {})
+            try:
+                backup_mod.rename_noreplace(root_fd, temp, root_fd, self.path.name)
+            except OSError as exc:
+                raise DatabaseUnavailableError(
+                    f"recovery could not publish the salvaged database ({exc!r}); it is kept at "
+                    f"{self.state_root / temp}; nothing was replaced (operator runbook)") from exc
+            os.fsync(root_fd)
+            live = os.stat(self.path.name, dir_fd=root_fd, follow_symlinks=False)
+            rescued, lost = int(done.get("rescued") or 0), int(done.get("lost") or 0)
+            record.update(phase="salvaged", live=[live.st_dev, live.st_ino], rescued=rescued, lost=lost)
+            self._write_recovery_record(record)
+            return rescued, lost
+        finally:
+            os.close(tfd)
+
+    def _new_bytes_refusal(self, projected: int, root_fd: int) -> str | None:
+        """Why a salvage/restore of `projected` NEW bytes is not allowed, or None (P-05/P-06)."""
+        quarantine = self.quarantine_status()
+        if quarantine["bytes"] + projected > quarantine["budget_bytes"]:
+            return (f"quarantine budget: {quarantine['bytes']} B quarantined + {projected} B projected "
+                    f"> {quarantine['budget_bytes']} B")
+        vfs = os.fstatvfs(root_fd)
+        free = vfs.f_bavail * vfs.f_frsize
+        reserve = storage_health.backup_reserve_bytes(vfs.f_blocks * vfs.f_frsize)
+        if reserve is None or free < projected + reserve:
+            return f"free space: {free} B < {projected} B projected + reserve {reserve} B"
+        return None
 
     def _side_connection(self) -> sqlite3.Connection:
         """Một kết nối CHỈ ĐỌC, riêng, không đi qua `_ThreadSafeConnection`.
@@ -1779,21 +2143,39 @@ class Store:
         except OSError:
             pass
 
-    def backup_database(self, destination: Path) -> Path:
-        """Create a transactionally consistent backup without replacing history."""
-        destination = destination.expanduser().absolute()
+    def backup_database(self, destination: Path, *, cancel: threading.Event | None = None,
+                        limits: BackupLimits | None = None, prune: bool = False,
+                        allow_premigration_prune: bool = False,
+                        protected: frozenset[str] = frozenset(), not_after: float | None = None,
+                        manifest_expected: bool = False) -> Path:
+        """A bounded, verified, atomically published copy of the live database (Task 082-C).
+
+        `VACUUM INTO` on a dedicated read-only side connection (never `self.conn`, never its
+        lock) under a hard deadline, a WAL ceiling, the free-space reserve and shutdown
+        cancellation; `integrity_check` on the completed copy only; publication by rename
+        inside the trusted backup directory, then fsync of that directory. `destination`
+        must lie under the state root. Raises `PermissionError` (unwritable directory),
+        `BackupError` (not published: skipped, aborted, failed), or
+        `PublicationIndeterminateError` (published, durability unconfirmed).
+
+        Task 082-C-R2: `not_after` (absolute `time.monotonic()`) caps the operation's deadline
+        - the start-up storage budget; the per-operation `max_seconds` stays an upper bound.
+        Success means the copy was verified, published AND confirmed durable before it.
+
+        Task 082-C-R3: admission first - under the backup-directory lock the verification
+        record must be readable (or legitimately absent: `manifest_expected` False) BEFORE any
+        stale cleanup, prune, live-database read, partial or worker; else `refused_unsafe`.
+        """
+        destination = Path(destination).expanduser().absolute()
         if destination.is_symlink():
             raise ValueError("backup destination must not be a symlink")
-        destination = destination.parent.resolve() / destination.name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        self._share_directory_with_group(destination.parent)
         # Hỏi TRƯỚC khi mở, để lỗi nói ra chuyện gì đã xảy ra. `sqlite3.connect`
         # vào một thư mục không ghi được chỉ trả về "unable to open database
         # file", và người đọc sẽ đi tìm database hỏng thay vì đi xem quyền.
         #
         # Fail closed, KHÔNG đổi sang chỗ khác: sao lưu ở một nơi mà lượt phục
         # hồi sẽ không tìm tới thì tệ hơn không sao lưu, vì nó trông như đã có.
-        if not os.access(destination.parent, os.W_OK):
+        if destination.parent.is_dir() and not os.access(destination.parent, os.W_OK):
             raise PermissionError(
                 f"không ghi được vào thư mục sao lưu {destination.parent}: "
                 f"{_describe_path(destination.parent)}. Database đang dùng là "
@@ -1803,74 +2185,487 @@ class Store:
                 f"sudo chgrp shield {destination.parent} && "
                 f"sudo chmod 770 {destination.parent}"
             )
-        temp = destination.with_suffix(destination.suffix + ".tmp")
-        if temp.is_symlink():
-            raise ValueError("backup temporary path must not be a symlink")
-        if temp.exists():
-            temp.unlink()
-        # Nguồn là kết nối đọc RIÊNG, không phải `self.conn`: sao chép vài GB
-        # trong lúc giữ khoá chung làm watchdog giết agent (xem
-        # `_side_connection`). Một bước duy nhất (`pages=-1`) giữ một giao
-        # dịch đọc suốt lượt chép nên bản sao nhất quán; WAL cho agent ghi
-        # tiếp trong lúc đó. Chép theo nhiều bước nhỏ thì mỗi lần agent ghi
-        # sẽ làm SQLite chép lại từ đầu, và với nhịp ghi liên tục thì không
-        # bao giờ xong.
-        source = self._side_connection()
-        backup_conn = sqlite3.connect(temp)
+        report: dict[str, Any] = {"destination": str(destination), "started": time.time()}
+        self.last_backup_report = report
+        if self._backup_disabled:
+            raise BackupError("skipped_disabled", self._backup_disabled)
+        if not self._backup_lock.acquire(blocking=False):
+            raise BackupError("skipped_busy", "another backup of this database is running")
         try:
-            source.backup(backup_conn)
+            return self._bounded_backup(destination, report, cancel or self._backup_cancel,
+                                        limits or BackupLimits.from_env(), prune,
+                                        allow_premigration_prune, protected, not_after, manifest_expected)
         finally:
-            backup_conn.close()
-            source.close()
-        os.chmod(temp, 0o600)
-        os.replace(temp, destination)
-        return destination
+            report["finished"] = time.time()
+            self._backup_lock.release()
 
-    def prune_backups(self, keep: int = 3) -> dict:
-        """Giữ `keep` bản mới nhất của mỗi loại sao lưu tự động; xoá file tạm bỏ dở.
+    def _bounded_backup(self, destination: Path, report: dict[str, Any], cancel: threading.Event,
+                        limits: BackupLimits, prune: bool, allow_premigration_prune: bool,
+                        protected: frozenset[str], not_after: float | None = None,
+                        manifest_expected: bool = False) -> Path:
+        # Task 082-C-R1: ONE deadline origin for the whole operation - worker start-up,
+        # copy, verification of the copy and the completion handoff. The grace period is
+        # only for cancelling and reaping; it never extends the time a copy may succeed in.
+        # Task 082-C-R2: the publication (fsyncs, no-replace rename, verification record)
+        # is inside it too, and it is capped by `not_after` (the start-up budget).
+        origin = time.monotonic()
+        deadline = origin + limits.max_seconds
+        if not_after is not None:
+            deadline = min(deadline, not_after)
+        report["deadline_s"] = round(deadline - origin, 3)
+        if cancel.is_set():
+            raise BackupError("aborted_shutdown", "shutdown in progress; no copy started")
+        try:
+            dfd = _open_trusted_directory(self.state_root, destination.parent)
+            root_fd = _open_trusted_directory(self.state_root, self.state_root, create=False)
+        except UnsafePathError as exc:
+            raise BackupError("refused_unsafe", str(exc)) from exc
+        lock_fd: int | None = None
+        partial: str | None = None
+        pfd: int | None = None
+        try:
+            lock_fd = backup_mod.acquire_directory_lock(dfd)
+            if lock_fd is None:
+                raise BackupError("skipped_busy", "another backup or recovery operation holds the backup "
+                                                  "directory lock (this or another process)")
+            # Task 082-C-R3: ADMISSION, under the directory lock that every writer of the record
+            # holds (the worker inherits it, and re-reads the record strictly before writing).
+            manifest = self._admission_manifest(dfd, manifest_expected)
+            report["manifest_state"] = ("unreadable" if manifest.get("unreadable") else
+                                        "absent" if manifest.get("absent") else "readable")
+            if manifest.get("provenance") == "undetermined":
+                raise BackupError("refused_provenance_undetermined",
+                                  f"backup not admitted: {manifest.get('reason')}; no verification record or "
+                                  "management baseline survives, so these files may have been managed. Nothing "
+                                  "was started, cleaned, pruned, recorded or replaced; an operator must establish "
+                                  "provenance (operator runbook)", manifest=manifest.get("reason"))
+            if manifest.get("unreadable"):
+                raise BackupError("refused_unsafe", f"backup not admitted: the verification record "
+                                  f"{backup_mod.MANIFEST_NAME} is {manifest.get('reason')}; no copy was "
+                                  "started and nothing was cleaned, pruned or replaced (operator runbook)",
+                                  manifest=manifest.get("reason"))
+            final = destination.name
+            if _lexists(dfd, final):
+                raise BackupError("failed_destination_exists", f"{final} already exists; it is never replaced")
+            entries = backup_mod.inventory(dfd, manifest)
+            gaps = backup_mod.provenance_gaps(entries)
+            if gaps:
+                # Task 082-C-R5: a readable record that does not account for every recognized
+                # backup is not provenance for them. Before any cleanup, read, prune, partial or
+                # worker: refused; no copy is published into (and recorded over) that gap.
+                report["provenance_gaps"] = gaps
+                raise BackupError("refused_provenance_incomplete",
+                                  f"backup not admitted: backup_provenance_incomplete: {len(gaps)} recognized "
+                                  f"backup(s) have no matching verification record ({', '.join(sorted(gaps)[:5])}); "
+                                  "nothing was started, cleaned, pruned, recorded or replaced; an operator must "
+                                  "establish their provenance (operator runbook)", provenance_gaps=gaps)
+            report["stale_partials_removed"] = self._remove_stale_partials(dfd, entries)
+            unresolved = {e.name: e.unresolved for e in entries if e.unresolved}
+            if unresolved:
+                report["unresolved"] = unresolved            # Task 082-C-R2F: protected, counted
+            indeterminate = self._indeterminate_names(dfd)
+            if indeterminate:
+                report["indeterminate_protected"] = sorted(indeterminate)
+            protected = protected | indeterminate
+            # The estimate is read on a side connection too: the backup never waits for,
+            # or holds, the shared Store lock. VACUUM INTO omits free pages.
+            estimate = self._live_page_bytes_side()
+            vfs = os.fstatvfs(dfd)
+            free, total = vfs.f_bavail * vfs.f_frsize, vfs.f_blocks * vfs.f_frsize
+            reserve = storage_health.backup_reserve_bytes(total)
+            report.update(estimate_bytes=estimate, free_bytes=free, reserve_bytes=reserve)
+            if reserve is None or free < estimate + reserve:
+                raise BackupError("skipped_low_space",
+                                  f"free {free} B < estimated copy {estimate} B + reserve {reserve} B")
+            # BEFORE the copy only the GLOBAL BUDGET may delete (oldest daily, manual,
+            # pre-upgrade, pre-migration; newest and newest-verified copies protected). The
+            # per-family count prune runs only AFTER a successful publication, so a failed
+            # copy never costs an existing backup that the count rule would have kept.
+            unlimited = 1 << 30
+            plan = backup_mod.plan_prune(
+                entries, keep=unlimited, premigration_keep=unlimited,
+                budget_bytes=limits.budget_bytes, incoming_bytes=estimate, protected_names=protected,
+                allow_premigration=allow_premigration_prune)
+            report["projected_backup_bytes"] = plan.projected_total
+            if plan.suspended:
+                report["pruning_suspended"] = plan.suspended
+            if not plan.budget_ok:
+                raise BackupError("skipped_budget", f"projected {plan.projected_total} B > budget "
+                                  f"{limits.budget_bytes} B after every permitted deletion"
+                                  + (f" ({plan.suspended})" if plan.suspended else ""))
+            if plan.deletions and not prune:
+                raise BackupError("skipped_budget", "making room would need deletions, which were not allowed")
+            report["pruned"] = self._execute_prune(dfd, plan)
+            partial, pfd = backup_mod.create_partial(dfd, final)
+            report["partial"] = partial
+            held = os.fstat(pfd)
+            if time.monotonic() >= deadline:
+                raise BackupError("aborted_deadline", "the deadline passed before the copy started")
 
-        Trước đây không có gì xoá sao lưu: máy thật tích 85 GB trong
-        `backups/` (mỗi bản ~2,5 GB, một bản mỗi ngày cộng một bản mỗi lần
-        cài gói). File `.tmp` còn lại là dấu vết một lượt sao lưu bị giết giữa
-        chừng — agent là tiến trình duy nhất tạo sao lưu hằng ngày và không
-        chạy song song với chính nó, nên lúc gọi hàm này không lượt nào đang
-        ghi vào chúng.
+            def free_now() -> int | None:
+                try:
+                    st = os.fstatvfs(dfd)
+                except OSError:
+                    return None
+                return st.f_bavail * st.f_frsize
 
-        CHỈ đụng tới đúng hai mẫu tên do Shield tạo: `shield-<ts>.db` (hằng
-        ngày) và `shield-pre-upgrade-<ts>.db` (preinst). Sao lưu trước
-        migration schema (`shield-pre-migration-*`) và mọi file khác được giữ
-        nguyên: chúng hiếm, và là đường lui duy nhất của một lần đổi schema.
-        """
-        directory = self.path.parent / "backups"
-        keep = max(1, int(keep))
-        result = {"deleted": 0, "freed_bytes": 0, "temporary_deleted": 0}
-        if not directory.is_dir():
+            # Task 082-C-R2: the worker also fsyncs, publishes (no-replace), fsyncs the
+            # directory and records the verification - under THIS deadline, which it is
+            # given as an absolute CLOCK_MONOTONIC value. Nothing that can block on the
+            # filesystem after the copy runs in this process any more.
+            worker, proc = backup_mod.run_worker(
+                {"op": "backup", "src_dirfd": root_fd, "src_name": self.path.name, "dst_dirfd": dfd,
+                 "partial": partial, "final": final, "partial_id": [held.st_dev, held.st_ino],
+                 "deadline": deadline, "manifest_required": report["manifest_state"] == "readable"},
+                pass_fds=(root_fd, dfd, lock_fd), deadline=deadline, cancel=cancel,
+                grace_seconds=limits.grace_seconds, poll_seconds=limits.poll_seconds,
+                wal_path=self.path, wal_ceiling_bytes=limits.wal_ceiling_bytes,
+                free_bytes=free_now, reserve_bytes=reserve or 0,
+                reserve_check_seconds=limits.reserve_check_seconds)
+            report["worker"] = {"pid": worker.pid, "returncode": worker.returncode, "reaped": worker.reaped,
+                                "killed": worker.killed, "cancel_to_exit_s": worker.cancel_to_exit_s,
+                                "spawn_to_first_message_s": worker.spawn_to_first_message_s,
+                                "phase_times": worker.phase_times, "stderr_tail": worker.stderr_tail[-300:]}
+            report["copy"] = {"outcome": worker.outcome, "detail": worker.detail, "took_s": worker.took_s,
+                              "phase": worker.phase, "reader_released": worker.reader_released,
+                              "interrupt_latency_s": worker.cancel_to_exit_s,
+                              "wal_peak_bytes": worker.wal_peak_bytes, "wal_samples": worker.wal_samples[-50:],
+                              "reserve_checks": worker.reserve_checks, "free_bytes_min": worker.free_bytes_min}
+            verified = next((m for m in reversed(worker.messages) if m.get("phase") == "verified"), None)
+            rows = list(verified.get("rows", [])) if verified else None
+            if verified:
+                report["verify"] = {"rows": rows[:5] if rows else rows,
+                                    "took_s": round(worker.phase_times.get("verified", 0)
+                                                    - worker.phase_times.get("verifying", 0), 4),
+                                    "user_version": verified.get("user_version"),
+                                    "auto_vacuum": verified.get("auto_vacuum")}
+            # The PHYSICAL state decides what happened to our copy - not the last message.
+            if backup_mod.same_file(dfd, final, pfd):
+                where = "published"
+            elif backup_mod.same_file(dfd, partial, pfd):
+                where = "partial"
+            else:
+                where = "elsewhere"
+            durable_at = worker.message_at.get("durable")
+            report["manifest_written"] = "pending_recorded" in worker.message_at
+            report["publication_timeline"] = {
+                phase: round(at - origin, 4) for phase, at in worker.message_at.items()}
+            if worker.outcome == "worker_unkillable":
+                # Its source reader may still exist: keep the handle, keep every file, and
+                # start no further backup until the agent restarts. The worker itself never
+                # renames once the deadline has passed.
+                self._stuck_workers.append(proc)
+                self._backup_disabled = f"worker_unkillable since {time.time():.0f}: {worker.detail}"
+                partial = None
+                if where == "published":
+                    self._protect_indeterminate(dfd, final, report)
+                report["publication"] = {"published": "indeterminate (worker not reaped)",
+                                         "partial": "not published (worker not reaped)"}.get(where, "unknown")
+                raise BackupError("worker_unkillable", worker.detail, reader_released=False,
+                                  publication=report["publication"])
+            if where == "published":
+                partial = None                         # never removed from here on
+                report["published"] = True
+                if durable_at is not None and durable_at <= deadline:
+                    report["durable"] = True
+                    report["publication"] = "durable"
+                    recorded_at = worker.message_at.get("recorded")
+                    # Task 082-C-R2F: SUCCESS needs the verification record (identity) inside
+                    # the deadline too. Durable but registered late or never: the file is
+                    # kept (its durable pending record keeps it unresolved and protected
+                    # across restarts) and the attempt is reported degraded, not healthy.
+                    if recorded_at is not None and recorded_at <= deadline:
+                        report["manifest"] = report["registration"] = "recorded"
+                        return destination
+                    if recorded_at is not None:
+                        report["manifest"] = report["registration"] = "recorded after the deadline"
+                        raise PublicationUnregisteredError(
+                            destination, "published_late_registration",
+                            "durable within the deadline, but its verification record completed only "
+                            f"{recorded_at - deadline:.3f} s after the deadline")
+                    why = next((str(m.get("detail", m.get("phase"))) for m in worker.messages
+                                if m.get("phase") in ("record_failed", "record_skipped")),
+                               f"worker ended ({worker.outcome}: {worker.detail})")
+                    report["manifest"] = report["registration"] = f"not recorded: {why}"
+                    raise PublicationUnregisteredError(
+                        destination, "published_unregistered",
+                        f"durable within the deadline, but not registered ({why}); kept as unresolved")
+                late = durable_at is not None
+                report["durable"] = False
+                report["publication"] = "indeterminate"
+                self._protect_indeterminate(dfd, final, report)
+                why = ("its durability was confirmed only after the deadline" if late else
+                       f"its durability was not confirmed ({worker.outcome}: {worker.detail})")
+                raise PublicationIndeterminateError(destination, OSError(errno.ETIMEDOUT, why), reason=why)
+            quarantined = next((m.get("name") for m in worker.messages if m.get("phase") == "quarantined"), None)
+            if quarantined is not None:                # the worker moved OUR failed copy aside
+                partial = None
+                raise BackupError("failed_integrity", "; ".join((rows or [])[:5]), quarantined=quarantined)
+            if where != "partial":
+                partial = None                         # not ours any more: never removed
+                raise BackupError("refused_unsafe", "the partial copy was replaced or moved during the backup")
+            if rows is not None and rows != ["ok"]:
+                # The worker did not get to move it aside: the failed copy is evidence and is
+                # never deleted, so it is moved here (a rename; no fsync in this process).
+                quarantined = backup_mod.rename_noreplace_unique(dfd, partial, dfd, f"{final}.failed-integrity")
+                partial = None
+                raise BackupError("failed_integrity", "; ".join(rows[:5]), quarantined=quarantined)
+            if worker.outcome == "completed":
+                raise BackupError("failed_worker", "the worker ended without publishing")
+            report["publication"] = "not published"
+            raise BackupError(worker.outcome, worker.detail)
+        except OSError as exc:
+            if isinstance(exc, (PublicationIndeterminateError, PublicationUnregisteredError)):
+                raise
+            if exc.errno == errno.ENOSPC:
+                raise BackupError("failed_enospc", repr(exc)) from exc
+            raise BackupError("failed_io", repr(exc)) from exc
+        finally:
+            if partial is not None:
+                # Our worker has been reaped and the lock is held: the partial (identity
+                # checked) and its journal can only be ours.
+                report["partial_removed"] = backup_mod.remove_partial(dfd, partial, pfd)
+            if pfd is not None:
+                os.close(pfd)
+            if lock_fd is not None:
+                backup_mod.release_directory_lock(lock_fd)
+            os.close(root_fd)
+            os.close(dfd)
+
+    def _live_page_bytes_side(self) -> int:
+        side = self._side_connection()
+        try:
+            page_size = int(side.execute("PRAGMA page_size").fetchone()[0])
+            pages = int(side.execute("PRAGMA page_count").fetchone()[0])
+            free = int(side.execute("PRAGMA freelist_count").fetchone()[0])
+        finally:
+            side.close()
+        return max(0, pages - free) * page_size
+
+    def _protect_indeterminate(self, dfd: int, final: str, report: dict[str, Any]) -> None:
+        """Task 082-C-R2: a backup that may be published but is not confirmed durable in time
+        is never deleted and never counted as verified. Until this agent restarts it is also
+        protected from every retention/budget prune (by inode identity, so a later different
+        file of that name gets no protection)."""
+        try:
+            st = os.stat(final, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return
+        self._indeterminate_publications[final] = (st.st_dev, st.st_ino)
+        report["indeterminate_protected"] = sorted(self._indeterminate_publications)
+
+    def _indeterminate_names(self, dfd: int) -> frozenset[str]:
+        """Reconcile the remembered indeterminate publications with the directory: one that
+        no longer exists as that same file (an operator moved it) is no longer protected."""
+        for name, identity in list(self._indeterminate_publications.items()):
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                still = (st.st_dev, st.st_ino) == identity
+            except OSError:
+                still = False
+            if not still:
+                del self._indeterminate_publications[name]
+        return frozenset(self._indeterminate_publications)
+
+    def _remove_stale_partials(self, dfd: int, entries: list) -> list[str]:
+        """Leftovers of an interrupted copy (legacy fixed-name `.tmp` files of the pre-082-C
+        writer; `.partial` files and their `-journal`). CALLER HOLDS THE DIRECTORY LOCK:
+        every cooperating operation holds it while its partial exists (its worker inherits
+        it), so a partial seen now has a dead owner. Only regular files with exactly these
+        names are removed, each re-checked against the inspected identity at unlink."""
+        removed = []
+        for entry in entries:
+            if (entry.kind in ("legacy_temp", "partial", "manifest_temp")
+                    and backup_mod.unlink_if_unchanged(dfd, entry) == "deleted"):
+                removed.append(entry.name)
+        return removed
+
+    def _execute_prune(self, dfd: int, plan: backup_mod.PrunePlan) -> list[dict[str, Any]]:
+        done = []
+        now = time.time()
+        for entry, reason in plan.deletions:
+            outcome = backup_mod.unlink_if_unchanged(dfd, entry)
+            record = {"name": entry.name, "family": entry.family, "bytes": entry.size,
+                      "age_s": round(now - entry.mtime_ns / 1e9, 1), "reason": reason,
+                      "verified": entry.verified, "outcome": outcome}
+            done.append(record)
+            logger.warning(event("backup_pruned", **{("file" if k == "name" else k): v for k, v in record.items()}))
+            if outcome == "deleted" and entry.family == "pre-migration":
+                self.add_audit_log("backup_pruned_pre_migration", record, "deleted by retention policy P-04")
+        return done
+
+    def prune_backups(self, keep: int = 3, *, premigration_keep: int = 2,
+                      budget_bytes: int | None = None, allow_premigration: bool = True) -> dict:
+        """Per-family retention (P-03/P-04) and stale partial cleanup in `backups/` (Task 082-C).
+
+        Keeps the newest `keep` copies of the daily, manual and pre-upgrade families and
+        `premigration_keep` pre-migration copies; never deletes the newest file or the newest
+        VERIFIED file of a family, nor the current schema-step pre-migration copy; with
+        `budget_bytes`, also prunes for the global budget in the approved order. Unknown
+        files and symlinks are never touched (reported as unmanaged); the quarantine family
+        is never deleted. Every unlink goes through the trusted directory fd and re-checks
+        the inspected file first."""
+        result: dict[str, Any] = {"deleted": 0, "freed_bytes": 0, "temporary_deleted": 0,
+                                  "deletions": [], "unmanaged": [], "budget_ok": True}
+        try:
+            dfd = _open_trusted_directory(self.state_root, self.state_root / "backups", create=False)
+        except FileNotFoundError:
             return result
-        families: dict[str, list[tuple[int, Path]]] = {"daily": [], "pre-upgrade": []}
-        daily = re.compile(r"^shield-(\d+)\.db$")
-        pre_upgrade = re.compile(r"^shield-pre-upgrade-(\d+)\.db$")
-        temporary = re.compile(r"^shield-(?:pre-upgrade-)?\d+\.db\.tmp(?:-journal)?$")
-        for entry in directory.iterdir():
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            if temporary.match(entry.name):
-                size = entry.stat().st_size
-                entry.unlink()
-                result["temporary_deleted"] += 1
-                result["freed_bytes"] += size
-                continue
-            for family, pattern in (("daily", daily), ("pre-upgrade", pre_upgrade)):
-                match = pattern.match(entry.name)
-                if match:
-                    families[family].append((int(match.group(1)), entry))
-        for entries in families.values():
-            entries.sort(reverse=True)
-            for _ts, entry in entries[keep:]:
-                size = entry.stat().st_size
-                entry.unlink()
-                result["deleted"] += 1
-                result["freed_bytes"] += size
-        return result
+        lock_fd: int | None = None
+        try:
+            # Task 082-C-R1: nothing is deleted while another operation (this or another
+            # process, or its worker) holds the directory lock; it is reported instead.
+            lock_fd = backup_mod.acquire_directory_lock(dfd)
+            if lock_fd is None:
+                result.update(skipped="directory lock held by another backup/recovery operation",
+                              uncertain=[n for n in os.listdir(dfd) if backup_mod.PARTIAL_PATTERN.match(n)])
+                return result
+            manifest = self._admission_manifest(dfd, self.get_baseline(MANIFEST_ESTABLISHED_KEY) == "1")
+            entries = backup_mod.inventory(dfd, manifest)
+            if manifest.get("unreadable"):
+                # Task 082-C-R3: nothing can be proven about any file: no cleanup, no prune.
+                result.update(skipped=(f"{manifest.get('reason')}; nothing deleted"
+                                       if manifest.get("provenance") == "undetermined" else
+                                       f"verification record {manifest.get('reason')}; nothing deleted"),
+                              provenance=manifest.get("provenance"),
+                              unresolved={e.name: e.unresolved for e in entries if e.unresolved},
+                              managed_bytes=sum(e.size for e in entries if e.kind == "managed"),
+                              unmanaged=[e.name for e in entries if e.kind == "unmanaged"])
+                return result
+            sizes = {e.name: e.size for e in entries}
+            removed = self._remove_stale_partials(dfd, entries)
+            result["temporary_deleted"] = len(removed)
+            result["freed_bytes"] += sum(sizes[name] for name in removed)
+            pending = self.get_baseline(PREMIGRATION_PENDING_KEY) or ""
+            plan = backup_mod.plan_prune(
+                entries, keep=max(1, int(keep)), premigration_keep=max(1, int(premigration_keep)),
+                budget_bytes=budget_bytes,
+                protected_names=frozenset({pending} - {""}) | self._indeterminate_names(dfd),
+                allow_premigration=allow_premigration)
+            done = self._execute_prune(dfd, plan)
+            deleted = [d for d in done if d["outcome"] == "deleted"]
+            if plan.suspended:
+                result.update(pruning_suspended=plan.suspended, provenance_gaps=backup_mod.provenance_gaps(entries))
+            result.update(deleted=len(deleted), deletions=done, budget_ok=plan.budget_ok,
+                          managed_bytes=plan.managed_bytes_after, protected=plan.protected,
+                          unmanaged=[e.name for e in entries if e.kind == "unmanaged"],
+                          unresolved={e.name: e.unresolved for e in entries if e.unresolved})
+            result["freed_bytes"] += sum(d["bytes"] for d in deleted)
+            return result
+        finally:
+            backup_mod.release_directory_lock(lock_fd)
+            os.close(dfd)
+
+    def create_backup(self, family: str = "daily", *, cancel: threading.Event | None = None,
+                      limits: BackupLimits | None = None) -> dict[str, Any]:
+        """One daily or manual backup with retention; never raises for an expected outcome.
+
+        Returns `status` in published | indeterminate | published_unregistered |
+        published_late_registration | skipped_* | aborted_* | failed_* | interrupt_unresponsive |
+        refused_unsafe, plus the measurements of the attempt."""
+        names = {"daily": "shield-{ts}.db", "manual": "shield-manual-{ts}.db"}
+        if family not in names:
+            raise ValueError(f"unsupported backup family {family!r}")
+        cancel = cancel or self._backup_cancel
+        limits = limits or BackupLimits.from_env()
+        destination = self.state_root / "backups" / names[family].format(ts=int(time.time()))
+        pending = self.get_baseline(PREMIGRATION_PENDING_KEY) or ""
+        manifest_expected = self.get_baseline(MANIFEST_ESTABLISHED_KEY) == "1"
+        outcome: dict[str, Any] = {"family": family, "path": str(destination)}
+        try:
+            self.backup_database(destination, cancel=cancel, limits=limits, prune=True,
+                                 allow_premigration_prune=True, protected=frozenset({pending} - {""}),
+                                 manifest_expected=manifest_expected)
+            outcome["status"] = "published"
+        except PublicationIndeterminateError as exc:
+            outcome.update(status="indeterminate", detail=str(exc))
+        except PublicationUnregisteredError as exc:
+            outcome.update(status=exc.status, detail=exc.detail)
+        except BackupError as exc:
+            outcome.update(status=exc.outcome, detail=exc.detail, **exc.info)
+        except PermissionError as exc:
+            outcome.update(status="refused_unsafe", detail=str(exc))
+        outcome["report"] = self.last_backup_report
+        if cancel.is_set():
+            return outcome                        # shutting down: no further database writes
+        self._note_manifest_state(self.last_backup_report)
+        now = time.time()
+        # Task 082-C-R3 invariant: ONLY a completed successful attempt (`published`: verified,
+        # durable and registered inside its deadline) advances the successful-backup time
+        # (`database_last_backup`, which the daily schedule is computed from), clears the
+        # unsuccessful-attempt streak and runs the post-publication count prune. A file that
+        # exists after an incomplete attempt is recorded separately and the attempt counts as
+        # unsuccessful, so the approved retry interval (not the 24 h cadence) applies.
+        if outcome["status"] == "published":
+            self.set_baseline("database_last_backup", str(now))
+            self.set_baseline("database_last_verified_copy", str(now))
+            outcome["retention"] = self.prune_backups(
+                limits.keep, premigration_keep=limits.premigration_keep, budget_bytes=limits.budget_bytes)
+            self.set_baseline("backup_consecutive_failures", "0")
+        elif outcome["status"] in INCOMPLETE_PUBLICATION_STATUSES:
+            self.set_baseline("database_last_backup_copy", str(now))      # physical-copy telemetry only
+            failures = int(self.get_baseline("backup_consecutive_failures") or 0) + 1
+            self.set_baseline("backup_consecutive_failures", str(failures))
+            outcome["consecutive_failures"] = failures
+        elif outcome["status"].startswith(("aborted_", "failed_", "interrupt_", "refused_")):
+            failures = int(self.get_baseline("backup_consecutive_failures") or 0) + 1
+            self.set_baseline("backup_consecutive_failures", str(failures))
+            outcome["consecutive_failures"] = failures
+            if outcome["status"] == "failed_integrity":
+                self.set_baseline("database_last_copy_integrity_failed", str(now))
+        return outcome
+
+    def _admission_manifest(self, dfd: int, manifest_expected: bool) -> dict[str, Any]:
+        """Task 082-C-R3: the verification record as admission sees it (caller holds the
+        directory lock). Unreadable, malformed, truncated, untrusted, a symlink or another
+        object - or MISSING although one existed before - is `unreadable`: no backup is
+        admitted, nothing is pruned, and the record is never replaced or repaired.
+        Task 082-C-R4: so is a missing record with no baseline when recognized backup state
+        exists (`provenance: undetermined`); only fresh storage is initialised."""
+        manifest = backup_mod.read_manifest(dfd)
+        if manifest.get("absent") and manifest_expected:
+            return {"entries": {}, "unreadable": True, "provenance": "lost",
+                    "reason": "missing, although a verification record existed in this directory before"}
+        if manifest.get("absent"):
+            # Task 082-C-R4: no record and no baseline. Only an EMPTY (fresh) directory may
+            # be initialised; recognized backup state means provenance is UNDETERMINED - the
+            # files may have been managed (pending, unresolved, the only good copy): nothing
+            # is deleted, published or recorded until an operator establishes provenance.
+            state, why = backup_mod.storage_provenance(dfd)
+            if state != "fresh":
+                return {"entries": {}, "unreadable": True, "provenance": "undetermined",
+                        "unresolved_reason": "provenance_undetermined", "reason": why}
+            manifest["provenance"] = "fresh"
+            return manifest
+        manifest.setdefault("provenance", "damaged" if manifest.get("unreadable") else "managed")
+        return manifest
+
+    def _note_manifest_state(self, report: dict[str, Any]) -> None:
+        """Remember (outside the backup path, which never touches the shared lock) that a
+        verification record exists, so that its later disappearance is detected."""
+        if report.get("manifest_state") == "readable" or report.get("manifest_written"):
+            if self.get_baseline(MANIFEST_ESTABLISHED_KEY) != "1":
+                self.set_baseline(MANIFEST_ESTABLISHED_KEY, "1")
+
+    def cancel_backups(self) -> None:
+        """Shutdown: a running copy is interrupted (bounded by the grace period); no new one starts."""
+        self._backup_cancel.set()
+
+    def quarantine_status(self) -> dict[str, Any]:
+        return backup_mod.quarantine_inventory(self.state_root, self.state_root / "backups")
+
+    def integrity_health(self, now: float | None = None) -> tuple[str, str, float]:
+        """`database_integrity` from verified COPIES (Task 082-C): (state, detail, value)."""
+        now = time.time() if now is None else now
+        verified = float(self.get_baseline("database_last_verified_copy") or 0)
+        failed = float(self.get_baseline("database_last_copy_integrity_failed") or 0)
+        if failed and failed >= verified:
+            return "failed", f"backup copy failed integrity_check at {failed:.0f}", 0.0
+        if verified and now - verified <= VERIFIED_COPY_MAX_AGE_S:
+            return "healthy", f"verified_on_copy {verified:.0f}", 1.0
+        if verified:
+            return "unknown", f"no verified copy for {(now - verified) / 3600:.1f} h (limit 48 h)", -1.0
+        return "unknown", "no verified backup copy yet", -1.0
 
     def database_stats(self) -> dict:
         page_count = int(self.conn.execute("PRAGMA page_count").fetchone()[0])

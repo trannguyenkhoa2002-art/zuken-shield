@@ -41,6 +41,13 @@ def _pre_upgrade(tmp_path, path, *, age_s=60.0, version=None):
         conn.close()
     stamp = time.time() - age_s
     os.utime(target, (stamp, stamp))
+    # Task 082-C-R4/R5: these cases model the upgrade of a MANAGED installation whose
+    # pre-upgrade copy carries a verified identity record. NOTE: today's packaging preinst
+    # does not register its copy - such an unregistered copy is unresolved (`unmatched` in a
+    # managed directory, `provenance_undetermined` without a record) and a NEW pre-migration
+    # copy is then refused (tests/test_t082c_r4_*, tests/test_t082c_r5_*): a deployment
+    # dependency (Option A), not exercised here.
+    _register_backups(backups)
     return backups
 
 
@@ -87,3 +94,20 @@ def test_a_non_empty_wal_written_after_the_copy_blocks_reuse(tmp_path):
     except sqlite3.DatabaseError:
         pass                                   # WAL giả hỏng không quan trọng: điều cần kiểm là quyết định sao lưu
     assert len(_pre_migration(backups)) == 1
+
+
+def _register_backups(backups):
+    """Task 082-C-R5 fixture: a verified identity record (dev, inode, size, mtime) for every
+    recognized backup present - copies that really were registered. An empty or partial
+    record over existing backups is NOT provenance (they would be unresolved: `unmatched`)."""
+    import json
+    import re as _re
+    entries = {}
+    for p in backups.iterdir():
+        if _re.fullmatch(r"shield-(?:manual-|pre-upgrade-|pre-migration-v\d+-)?\d+\.db", p.name) and p.is_file():
+            st = p.stat()
+            entries[p.name] = {"state": "verified", "integrity": "ok", "dev": st.st_dev, "ino": st.st_ino,
+                               "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    record = backups / ".shield-backup-verified.json"
+    record.write_text(json.dumps({"version": 1, "entries": entries}))
+    os.chmod(record, 0o600)

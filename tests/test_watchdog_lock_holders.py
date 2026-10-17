@@ -62,7 +62,11 @@ def _holds_shared_lock_during(store, operation) -> bool:
 
     worker = threading.Thread(target=run)
     worker.start()
-    completed_while_locked = finished.wait(1.0)
+    # Task 082-C-R2: an operation that needs the lock can never finish while it is held,
+    # however long we wait - the window only has to exceed the operation's own duration.
+    # 1 s was below the occasional ~0.8 s worker start-up stall seen on both pre-R2 and R2
+    # (spawn_to_first_message_s), so a lock-free backup could be misread as lock-bound.
+    completed_while_locked = finished.wait(4.0)
     release.set()
     worker.join(10)
     thread.join(5)
@@ -105,14 +109,26 @@ def test_the_maintenance_loop_uses_the_separate_connection_and_a_daily_cadence()
     source = AGENT.read_text(encoding="utf-8")
     start = source.index("async def maintenance_loop(")
     body = source[start:source.index("\ndef ", start)]
-    # Task 081: the daily verdict uses `integrity_status`, which ALWAYS runs on the
-    # separate read connection (asserted below) and never reports busy as corrupt.
-    assert "store.integrity_status" in body
+    # Task 082-C (amended; design §5, approved contract): the scheduled FULL read of the
+    # LIVE database is removed from the maintenance loop. Integrity is verified on the
+    # completed backup COPY (in the supervised worker, `backup.worker_main`, after the live
+    # source connection is closed - Task 082-C-R1), and
+    # `database_integrity` comes from `Store.integrity_health()` (verified copies, 48 h).
+    # Before 082-C this test asserted the live `store.integrity_status` call and its daily
+    # cadence constant (`INTEGRITY_CHECK_INTERVAL_S`), which the new contract removes.
+    code = "\n".join(line for line in body.splitlines() if not line.strip().startswith("#"))
+    assert "store.integrity_status" not in code and "integrity_check" not in code
+    assert "store.integrity_health()" in body
+    from shield.agent import backup as backup_mod
+    worker_src = inspect.getsource(backup_mod.worker_main)
+    copy_op = worker_src[worker_src.index('if op == "backup":'):worker_src.index('elif op == "inspect":')]
+    assert copy_op.index("src.close()") < copy_op.index("PRAGMA integrity_check")
+    assert '_ro_uri(spec["dst_dirfd"], spec["partial"])' in copy_op
+    # `integrity_status` stays for explicit offline/operator use - still never on the
+    # shared connection (the original Task 081 assertion, kept).
     status_src = inspect.getsource(Store.integrity_status)
     assert "self._side_connection()" in status_src and "self.conn.execute" not in status_src
-    assert "database_last_integrity_check" in body
-    assert "INTEGRITY_CHECK_INTERVAL_S" in body
-    assert re.search(r"^INTEGRITY_CHECK_INTERVAL_S = 86400$", source, re.MULTILINE)
+    assert not re.search(r"^INTEGRITY_CHECK_INTERVAL_S = ", source, re.MULTILINE)
 
 
 # --- Type=notify ---------------------------------------------------------
@@ -159,6 +175,9 @@ def test_backups_are_pruned_per_family_and_stale_temporaries_removed(tmp_path):
     ]
     for path in keep_out:
         _touch(path)
+    # Task 082-C-R5: the managed copies are registered (identity records); `operator-copy.db`
+    # is not a recognized name and stays unmanaged (never touched).
+    _register_backups(backups)
 
     result = store.prune_backups(keep=3)
 
@@ -218,10 +237,21 @@ def test_the_size_cap_still_trims_events_once_the_graph_is_clean(tmp_path):
 def test_backups_are_pruned_after_the_new_copy_exists():
     """Dọn trước khi chép để lại keep+1 bản (thấy trên máy thật) và có thể xoá
     một bản tốt trước khi bản mới chép xong."""
+    # Task 082-C (amended): the maintenance loop calls `run_backup` -> `Store.create_backup`,
+    # which keeps the original rule: the per-family COUNT prune runs only after the new
+    # copy was published (before 082-C the loop called backup_database then prune_backups
+    # itself). Before the copy only the global-budget prune may delete, never the newest
+    # or newest-verified copy (test_t082c_backup_budget.py).
     source = AGENT.read_text(encoding="utf-8")
     start = source.index("async def maintenance_loop(")
     body = source[start:source.index("\ndef ", start)]
-    assert body.index("store.backup_database") < body.index("store.prune_backups")
+    assert "run_backup(store, \"daily\")" in body and "store.prune_backups" not in body
+    create = inspect.getsource(Store.create_backup)
+    assert create.index("self.backup_database(") < create.index("self.prune_backups(")
+    # Task 082-C-R3: only a SUCCESSFUL attempt (`published`) reaches the success branch with
+    # the post-publication count prune; still before the prune.
+    published = create.index('if outcome["status"] == "published":')
+    assert published < create.index("self.prune_backups(")
 
 
 def test_a_refused_checkpoint_does_not_abort_maintenance(tmp_path):
@@ -355,3 +385,20 @@ def test_event_trimming_releases_the_lock_between_chunks(tmp_path, monkeypatch):
     assert store._enforce_size_cap(1, batch=450) == 450
     store.conn._conn = original
     assert len(commits) >= 5, "450 dòng chia đợt 100 phải là >= 5 transaction riêng"
+
+
+def _register_backups(backups):
+    """Task 082-C-R5 fixture: a verified identity record (dev, inode, size, mtime) for every
+    recognized backup present - copies that really were registered. An empty or partial
+    record over existing backups is NOT provenance (they would be unresolved: `unmatched`)."""
+    import json
+    import re as _re
+    entries = {}
+    for p in backups.iterdir():
+        if _re.fullmatch(r"shield-(?:manual-|pre-upgrade-|pre-migration-v\d+-)?\d+\.db", p.name) and p.is_file():
+            st = p.stat()
+            entries[p.name] = {"state": "verified", "integrity": "ok", "dev": st.st_dev, "ino": st.st_ino,
+                               "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    record = backups / ".shield-backup-verified.json"
+    record.write_text(json.dumps({"version": 1, "entries": entries}))
+    os.chmod(record, 0o600)

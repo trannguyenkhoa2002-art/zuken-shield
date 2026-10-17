@@ -720,7 +720,9 @@ def test_maintenance_postpones_long_readers_at_wal_warning(tmp_path, monkeypatch
     monitor.observe(_s(600))
     called = {"integrity": 0, "backup": 0}
     monkeypatch.setattr(s, "integrity_status", lambda **k: called.__setitem__("integrity", 1) or ("ok", "ok"))
-    monkeypatch.setattr(s, "backup_database", lambda p: called.__setitem__("backup", 1))
+    # Task 082-C (amended): the copy now runs through `create_backup` (any signature).
+    monkeypatch.setattr(s, "backup_database", lambda *a, **k: called.__setitem__("backup", 1))
+    monkeypatch.setattr(s, "create_backup", lambda *a, **k: called.__setitem__("backup", 1) or {})
     monkeypatch.setenv("SHIELD_FORENSIC_CHECKPOINT", str(tmp_path / "cp.json"))
     monkeypatch.setenv("SHIELD_PCAP_DIR", str(tmp_path / "pcaps"))
 
@@ -739,7 +741,11 @@ def test_maintenance_postpones_long_readers_at_wal_warning(tmp_path, monkeypatch
     health = {h["metric"]: h for h in s.system_health()}
     s.close()
     assert called == {"integrity": 0, "backup": 0}
-    assert health["database_integrity"]["state"] == "unknown" and "postponed" in health["database_integrity"]["detail"]
+    # Task 082-C (amended; design §5): there is no live integrity read left to postpone.
+    # `database_integrity` comes from verified copies: none yet -> UNKNOWN, never healthy.
+    # (Before 082-C: "unknown" with "postponed: WAL level warning" for the live read.)
+    assert health["database_integrity"]["state"] == "unknown"
+    assert health["database_integrity"]["detail"] == "no verified backup copy yet"
     assert "postponed" in health["last_backup"]["detail"]
 
 
@@ -748,8 +754,12 @@ def test_maintenance_busy_integrity_is_unknown_not_failed(tmp_path, monkeypatch)
 
     s = Store(tmp_path / "shield.db", allow_migration=True)
     monkeypatch.setattr(s, "integrity_status", lambda **k: ("busy", "SQLITE_BUSY(5): database is locked [busy]"))
-    monkeypatch.setattr(s, "backup_database", lambda p: None)
-    monkeypatch.setattr(s, "prune_backups", lambda keep: {"deleted": 0, "temporary_deleted": 0, "freed_bytes": 0})
+    # Task 082-C (amended): the live integrity read is gone (design §5); the equivalent
+    # BUSY condition now arises in the bounded backup copy. A busy copy is not corruption:
+    # no failed integrity health, no INTEGRITY_FAILED alert, no corruption marker.
+    monkeypatch.setattr(s, "create_backup", lambda *a, **k: {
+        "family": "daily", "status": "failed_io", "detail": "SQLITE_BUSY(5): database is locked [busy]",
+        "report": {}, "consecutive_failures": 1})
     monkeypatch.setenv("SHIELD_FORENSIC_CHECKPOINT", str(tmp_path / "cp.json"))
     monkeypatch.setenv("SHIELD_PCAP_DIR", str(tmp_path / "pcaps"))
     bus = Bus(max_queue_size=8)
