@@ -10,6 +10,10 @@ DEB="$(ls shield-monitor_*_amd64.deb)"
 grep -F "  $DEB" SHA256SUMS | sha256sum -c -
 TOOL_DIR="$(mktemp -d)"; trap 'rm -rf "$TOOL_DIR"' EXIT
 dpkg-deb --control "$DEB" "$TOOL_DIR/control"
+if [ -n "$(dpkg --audit)" ]; then
+    echo "==> Lần cài trước bị ngắt, đang hoàn tất / finishing an interrupted installation"
+    dpkg --configure -a
+fi
 python3 -I "$TOOL_DIR/control/shield-upgrade" prepare
 python3 -I "$TOOL_DIR/control/shield-upgrade" check
 # apt's sandbox user cannot read a home directory; give it a readable copy.

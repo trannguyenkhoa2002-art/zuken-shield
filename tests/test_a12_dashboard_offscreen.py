@@ -145,3 +145,15 @@ def test_production_entry_point_has_no_sample_mode(monkeypatch, tmp_path):
         window.close()
     with pytest.raises(SystemExit):
         command_center.main(["--data", "synthetic"])
+
+
+@pytest.mark.parametrize("width", [1280, 1366, 1536, 1920])
+def test_header_and_filter_controls_do_not_overlap(live, width):
+    window, _client, _nav = live
+    window.resize(width, 1024)
+    window.show()
+    QApplication.processEvents()
+    bar, events = window.topbar, window.recent
+    assert bar.search.geometry().right() < bar.agent_dot.geometry().left()
+    assert events.tabs.geometry().right() < events.live_label.geometry().left()
+    assert events.title.geometry().left() + 135 < events.tabs.geometry().left()

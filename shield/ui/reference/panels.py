@@ -309,8 +309,9 @@ class TopBar(QWidget):
         # search keeps its reference width and centre proportionally
         sw = int(569 * max(1.0, sx * 0.95))
         sx0 = int(415 * sx) if sx > 1 else 415
-        self.search.setGeometry(sx0, 19, sw, 42)
         right = w - tk.REF_W
+        # Narrower than the reference: the search box ends before the agent status.
+        self.search.setGeometry(sx0, 19, min(sw, 1127 + right - 16 - sx0), 42)
         self.marker.adjustSize()
         self.marker.move(sx0 + sw + 20, 40 - self.marker.height() // 2)
         self.agent_dot.move(1127 + right, 32)
@@ -981,8 +982,10 @@ class RecentEventsPanel(Panel):
         w = self.width()
         self.title.setGeometry(23, 12, 200, 22)
         self.tabs.adjustSize()
-        tabs_x = int(377 + (w - 929) * 0.5)
-        self.tabs.setGeometry(tabs_x, 10, self.tabs.sizeHint().width(), 26)
+        tabs_w = self.tabs.sizeHint().width()
+        # Narrower than the reference: the filters end before the Live controls.
+        tabs_x = min(int(377 + (w - 929) * 0.5), w - 172 - tabs_w)
+        self.tabs.setGeometry(tabs_x, 10, tabs_w, 26)
         self.live_label.setGeometry(w - 164, 12, 40, 22)
         self.live_pause.setGeometry(w - 129, 13, 20, 20)
         self.toggle.setGeometry(w - 100, 12, 38, 22)
