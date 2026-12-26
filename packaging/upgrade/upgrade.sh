@@ -24,6 +24,7 @@ fi
 python3 -I "$TOOL_DIR/control/shield-upgrade" prepare
 python3 -I "$TOOL_DIR/control/shield-upgrade" check
 chmod 755 "$TOOL_DIR"      # apt's sandbox user reads the package
-apt-get install -y "$TOOL_DIR/$DEB"
+# After an interrupted run apt may still hold its lock for a while.
+apt-get -o DPkg::Lock::Timeout=300 install -y "$TOOL_DIR/$DEB"
 systemctl --no-pager is-active shield-agent shield-privileged shield-guardian.timer
 echo "==> Xong / done: $(dpkg-query -W -f '${Package} ${Version}' shield-monitor)"
