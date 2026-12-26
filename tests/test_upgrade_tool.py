@@ -201,3 +201,4 @@ def test_upgrade_script_empties_the_wal_before_anything_stops_the_agent():
     order = [text.index("systemctl stop shield-guardian.timer shield-guardian.service"), text.index("shield-upgrade\" settle"),
              text.index("shield-upgrade\" prepare"), text.index("shield-upgrade\" check"), text.index("apt-get -o")]
     assert order == sorted(order)
+    assert order[-1] < text.index("systemctl start shield-guardian.timer\n    GUARDIAN_STOPPED="), "started again on success"

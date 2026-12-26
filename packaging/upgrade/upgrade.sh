@@ -46,6 +46,14 @@ python3 -I "$TOOL_DIR/control/shield-upgrade" check
 chmod 755 "$TOOL_DIR"      # apt's sandbox user reads the package
 # After an interrupted run apt may still hold its lock for a while.
 apt-get -o DPkg::Lock::Timeout=300 install -y "$TOOL_DIR/$DEB"
-GUARDIAN_STOPPED=
-systemctl --no-pager is-active shield-agent shield-privileged shield-guardian.timer
+if [ -d /run/systemd/system ]; then
+    # apt does nothing when this very version was already configured above: start it here.
+    systemctl start shield-guardian.timer
+    GUARDIAN_STOPPED=
+    for unit in shield-agent.service shield-privileged.service shield-guardian.timer; do
+        state="$(systemctl is-active "$unit" || true)"
+        echo "$unit: $state"
+        [ "$state" = active ] || { echo "!!  $unit không chạy / is not running: sudo systemctl status $unit" >&2; exit 1; }
+    done
+fi
 echo "==> Xong / done: $(dpkg-query -W -f '${Package} ${Version}' shield-monitor)"
