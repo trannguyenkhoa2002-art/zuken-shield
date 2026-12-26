@@ -8,6 +8,12 @@ set -e
 SHIELD_HOME=/opt/shield
 VENV="$SHIELD_HOME/.venv"
 
+# preinst stopped the guardian. If this script fails, the guardian is needed most.
+guardian_on_failure() {
+    [ "$?" -eq 0 ] || [ ! -d /run/systemd/system ] || systemctl enable --now shield-guardian.timer || true
+}
+trap guardian_on_failure EXIT
+
 # pip builds inside $SHIELD_HOME and leaves build/ behind. setuptools would copy
 # modules of the PREVIOUS release from there into the new wheel.
 rm -rf "$SHIELD_HOME/build" "$SHIELD_HOME/shield.egg-info"

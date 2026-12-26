@@ -59,3 +59,20 @@ def test_only_an_installed_packet_collector_can_have_stopped(tmp_path, monkeypat
     asyncio.run(packet_ingest.ingest_loop(None, socket_path=str(tmp_path / "absent.sock"),
                                           store=Health(), retry=False))
     assert bool(detect_problems(rows)) is installed
+
+
+def test_a_graph_error_does_not_discard_another_threads_open_write(tmp_path, monkeypatch):
+    from shield.agent.store import GraphIngestError, Store
+    from shield.common.models import Event
+    from shield.evidence import graph
+
+    store = Store(tmp_path / "s.db")
+    monkeypatch.setattr(graph.EvidenceGraph, "ingest", lambda *_: (_ for _ in ()).throw(ValueError("x")))
+    # As set_incident_state does: the statement, then (lock released between them) the commit.
+    store.conn.execute("INSERT INTO baseline(key,value,set_ts) VALUES('pending','1',0)")
+    with pytest.raises(GraphIngestError):
+        store.ingest_event(Event(1.0, "kernel", "socket_connect", {
+            "pid": 7, "start_ticks": "1", "comm": "x", "remote_ip": "192.0.2.9", "remote_port": 443}))
+    store.conn.commit()
+    assert store.get_baseline("pending") == "1"
+    assert store.conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1

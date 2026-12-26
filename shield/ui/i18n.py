@@ -2865,6 +2865,7 @@ STRINGS: dict[str, tuple[str, str]] = {
     # B1-R5: the DASHBOARD sends queries only; the socket, the agent and the
     # full Shield application are not made read-only by it.
     "ref.agent.connected_sub": ("Bảng chỉ gửi truy vấn", "Dashboard queries only"),
+    "ref.agent.monitoring_unknown": ("Chưa rõ giám sát", "Monitoring not checked"),
     "ref.agent.paused": ("Giám sát tạm dừng", "Monitoring paused"),
     "ref.agent.paused_part": ("Tạm dừng một phần", "Partly paused"),
     "ref.agent.disconnected": ("Mất kết nối agent", "Agent disconnected"),

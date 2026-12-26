@@ -9,7 +9,8 @@ Type=simple
 User=root
 Group=shield
 RuntimeDirectory=shield-helper
-RuntimeDirectoryMode=0770
+# Only the root agent uses the helper.
+RuntimeDirectoryMode=0700
 ExecStart=/opt/shield/.venv/bin/python -m shield.privileged
 Restart=on-failure
 RestartSec=3

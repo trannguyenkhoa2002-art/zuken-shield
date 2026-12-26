@@ -27,21 +27,45 @@ logger = logging.getLogger("shield.authority")
 
 ACTION_RESPOND = "com.zuken.shield.respond"
 ACTION_CONFIGURE = "com.zuken.shield.configure"
+ACTION_DISABLE = "com.zuken.shield.disable"
 AUTH_TIMEOUT_S = 120.0
+MAX_WAITING_PER_UID = 4
 
 # Effects outside Shield (firewall, processes, neighbour table, isolation).
 RESPOND_COMMANDS = frozenset({
     "block_ip", "unblock_ip", "block_mac", "unblock_mac", "pin_gateway_arp",
     "response_execute", "response_approve", "response_rollback", "renew_isolation",
-    "set_evasion", "set_tarpit", "watch_device",
+    "set_evasion", "set_tarpit", "watch_device", "unwatch_device", "response_deny",
+    # Hashes any file root can read when asked about a quarantine.
+    "response_preview",
+})
+# Stops protection or silences it. Asked every time: no retained authorization.
+DISABLE_COMMANDS = frozenset({
+    "pause_monitoring", "shutdown_agent", "suppression_add",
+    "set_response_kill_switch", "set_ai_kill_switch",
 })
 # Silences or redirects protection, changes what is trusted, or reveals secrets.
 CONFIGURE_COMMANDS = frozenset({
-    "pause_monitoring", "shutdown_agent", "suppression_add", "baseline_reset",
-    "reset_scan_session", "set_response_kill_switch", "set_ai_kill_switch",
-    "set_gateway_baseline", "set_dns_baseline", "trust_device", "set_backup_policy",
+    "baseline_reset", "reset_scan_session", "set_gateway_baseline", "set_dns_baseline", "trust_device", "set_backup_policy",
     "set_log_export", "set_router_backend", "add_authorized_range", "fleet_enroll",
-    "list_wifi_passwords",
+    "list_wifi_passwords", "incident_set_state", "gray_zone_decide", "case_state",
+    "set_scan_schedule", "merge_devices", "split_device", "set_ai_explanation",
+    "backup_now",       # rotates earlier manual backups away
+    "snapshot_state",   # root writes a new file each time
+})
+# Everything else the agent understands: reads, analysis, additions, and changes in
+# the safe direction. A command in no set is refused (`test_a12_authority`).
+OPEN_COMMANDS = frozenset({
+    "advanced_status_now", "ai_kill_switch_now", "analyze_alerts", "assessment_history_now",
+    "assessment_run_default", "backup_status_now", "case_create", "case_note", "chat_history",
+    "chat_open", "chat_send", "dashboard_summary_now", "detect_gateway_ip_now", "discover_deep",
+    "discover_now", "dns_hijack_check", "dns_status_now", "evasion_status_now", "expert_get_event",
+    "expert_search_events", "get_ai_explanation_state", "get_log_export_status", "gray_zone_list",
+    "health_status_now", "investigate_incident", "monitoring_status_now", "poll_router_traffic_now",
+    "remove_authorized_range", "response_job_detail", "response_jobs_now", "response_kill_switch_now",
+    "resume_monitoring", "scan_authorized_range", "security_search", "self_port_scan",
+    "tarpit_status_now", "untrust_device", "update_device_metadata", "workspace_groups",
+    "workspace_history",
 })
 
 
@@ -50,7 +74,24 @@ def required_action(cmd: object) -> str | None:
         return ACTION_RESPOND
     if cmd in CONFIGURE_COMMANDS:
         return ACTION_CONFIGURE
+    if cmd in DISABLE_COMMANDS:
+        return ACTION_DISABLE
     return None
+
+
+def request_details(cmd: str, msg: dict, pid: int) -> dict[str, str]:
+    """What the authentication dialog says. The target comes from the message: plain
+    characters only, so it cannot imitate other text of the dialog."""
+    target = next((str(msg[key]) for key in
+                   ("ip", "mac", "target", "subject", "scope", "incident_id", "rule_id", "job_id") if msg.get(key)), "-")
+    try:
+        program = os.readlink(f"/proc/{int(pid)}/exe")
+    except OSError:
+        program = "?"
+
+    def clean(text: str) -> str:
+        return "".join(c if c.isascii() and (c.isalnum() or c in ".:/_-") else "_" for c in text)[:64]
+    return {"command": clean(cmd), "target": clean(target), "program": clean(program), "pid": str(int(pid))}
 
 
 def process_start_time(pid: int, proc_root: Path = Path("/proc")) -> int | None:
@@ -88,11 +129,15 @@ class PolkitAuthorizer:
     def __init__(self, runner: Runner = _run_pkcheck, pkcheck: str | None = None) -> None:
         self._runner = runner
         self._pkcheck = pkcheck or shutil.which("pkcheck", path="/usr/bin:/bin")
+        # One dialog per user at a time and a short queue: a client cannot start
+        # hundreds of pkcheck processes inside the agent's task limit.
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._waiting: dict[int, int] = {}
 
-    async def authorize(self, cmd: str, peer: dict) -> Decision:
+    async def authorize(self, cmd: str, peer: dict, msg: dict | None = None) -> Decision:
         action = required_action(cmd)
         if action is None:
-            return Decision(True, "query")
+            return Decision(True, "query") if cmd in OPEN_COMMANDS else Decision(False, "unknown command")
         uid, pid, start = peer.get("uid"), peer.get("pid"), peer.get("start_time")
         if uid == 0:
             return Decision(True, "root")
@@ -102,12 +147,19 @@ class PolkitAuthorizer:
             return Decision(False, "peer process changed")
         if not self._pkcheck:
             return Decision(False, "polkit is not available")
+        if self._waiting.get(uid, 0) >= MAX_WAITING_PER_UID:
+            return Decision(False, "too many authentication requests are waiting")
+        argv = [self._pkcheck, "--action-id", action, "--process", f"{pid},{start},{uid}", "--allow-user-interaction"]
+        for key, value in request_details(cmd, msg or {}, pid).items():
+            argv += ["--detail", key, value]
+        self._waiting[uid] = self._waiting.get(uid, 0) + 1
         try:
-            code = await self._runner([
-                self._pkcheck, "--action-id", action, "--process", f"{pid},{start},{uid}",
-                "--allow-user-interaction"])
+            async with self._locks.setdefault(uid, asyncio.Lock()):
+                code = await self._runner(argv)
         except (OSError, TimeoutError, asyncio.TimeoutError) as exc:
             return Decision(False, f"polkit check failed: {type(exc).__name__}")
+        finally:
+            self._waiting[uid] -= 1
         return Decision(True, action) if code == 0 else Decision(False, "administrator authentication refused")
 
 
@@ -122,12 +174,12 @@ async def guarded_command(msg: dict, handler: Callable[[dict], Awaitable[None]],
     """The only path from the socket to `handle_command`."""
     cmd = str(msg.get("cmd", ""))
     action = required_action(cmd)
-    if authorizer is not None and action is not None:
+    if authorizer is not None and (action is not None or cmd not in OPEN_COMMANDS):
         raw = msg.get("_peer")
         peer: dict = raw if isinstance(raw, dict) else {}
-        decision = await authorizer.authorize(cmd, peer)
+        decision = await authorizer.authorize(cmd, peer, msg)
         principal = f"uid={peer.get('uid', '?')}:pid={peer.get('pid', '?')}:client={peer.get('client_id', '')}"
-        record = {"cmd": cmd, "principal": principal, "action": action}
+        record = {"cmd": cmd[:64], "principal": principal, "action": action}
         if not decision.allowed:
             logger.warning("Từ chối lệnh %s của %s: %s", cmd, principal, decision.detail)
             store.add_audit_log("ipc_command_refused", record, decision.detail)

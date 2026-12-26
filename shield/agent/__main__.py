@@ -2829,6 +2829,10 @@ async def handle_command(
         since = bounded_since(msg.get("since"), now_ts)
         counts = await asyncio.to_thread(dashboard_summary, Path(store.path).absolute(), since)
         integrity, _detail, _value = await asyncio.to_thread(store.integrity_health)
+        if Store.corruption_suspected(Path(store.path)) or any(
+                row["component"] == "telemetry_persistence" and not row["healthy"]
+                for row in await asyncio.to_thread(store.collector_health)):
+            integrity = "failed"        # a good copy does not make failing writes healthy
         await ipc.send_to(client_id, "dashboard_summary", {
             "request_id": request_id, "since": since, "ts": now_ts, "database": integrity,
             "paused": monitoring.state().to_dict()["paused"], **counts})

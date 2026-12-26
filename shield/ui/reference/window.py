@@ -112,6 +112,7 @@ class ReferenceWindow(QWidget):
         self.globe.setAccessibleName(t("ref.globe.decorative"))
         unavailable_tip = t("ref.metric.unavailable_tip")
         self._summary: dict | None = None
+        self._paused: list | None = None      # paused scopes; None = the agent has not said
         self._agent_state = "unknown"
         self._show_summary(None)
         self.timeline.set_unavailable(t("ref.timeline.unavailable"), unavailable_tip)
@@ -177,10 +178,12 @@ class ReferenceWindow(QWidget):
         from shield.ui.i18n import t
 
         sub = detail if (state == "error" and detail) else t(f"ref.agent.{state}_sub") if state != "error" else ""
-        paused = (self._summary or {}).get("paused") if state == "connected" else None
-        if paused:
+        if state == "connected" and self._paused is None and self.summary is not None:
+            self.topbar.set_agent_state("unknown", t("ref.agent.connected"), t("ref.agent.monitoring_unknown"),
+                                        t("ref.agent.tooltip"))
+        elif state == "connected" and self._paused:
             # Connected but not watching must never look like normal operation.
-            shown = "paused" if "passive" in paused else "paused_part"
+            shown = "paused" if "passive" in self._paused else "paused_part"
             self.topbar.set_agent_state(shown, t(f"ref.agent.{shown}"), t("ref.agent.connected"), t("ref.agent.tooltip"))
         else:
             self.topbar.set_agent_state(state, t(f"ref.agent.{state}"), sub, t("ref.agent.tooltip"))
@@ -191,6 +194,11 @@ class ReferenceWindow(QWidget):
         """Live counts for the cards (`summary.DashboardSummary`); retired with this window."""
         self.summary = source
         source.changed.connect(self._show_summary)
+        source.monitoring.connect(self._on_monitoring)
+
+    def _on_monitoring(self, paused) -> None:
+        self._paused = paused
+        self._on_agent(self.binding.agent, self.binding.agent_detail)
 
     def _show_summary(self, data) -> None:
         """Cards from the agent's counts; an item without a number stays unavailable."""
@@ -207,10 +215,7 @@ class ReferenceWindow(QWidget):
                 card.set_measured(f"{value:,}", caption, t(f"ref.metric.{key}_tip"))
             else:
                 card.set_unavailable(t("ref.metric.unavailable"), t("ref.metric.unavailable_tip"))
-        if self.binding is None:            # still being built
-            self._show_health()
-        else:
-            self._on_agent(self.binding.agent, self.binding.agent_detail)
+        self._show_health()
 
     def _show_health(self) -> None:
         from shield.ui.i18n import t

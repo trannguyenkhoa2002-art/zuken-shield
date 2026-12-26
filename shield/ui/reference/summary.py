@@ -23,6 +23,7 @@ def start_of_today(now: float) -> float:
 
 class DashboardSummary(QObject):
     changed = Signal(object)          # dict of the last accepted reply, or None
+    monitoring = Signal(object)       # paused scopes; [] = running; None = not known
 
     def __init__(self, client, *, clock=time.time, parent=None) -> None:
         super().__init__(parent)
@@ -40,6 +41,7 @@ class DashboardSummary(QObject):
     def on_connection(self, connected: bool) -> None:
         if self.closed:
             return
+        self.monitoring.emit(None)       # the last known state belongs to the old connection
         if connected:
             self.request()
             self._timer.start()
@@ -61,8 +63,8 @@ class DashboardSummary(QObject):
     def on_message(self, msg: dict) -> None:
         if self.closed or not isinstance(msg, dict):
             return
-        if msg.get("type") == "monitoring_state":     # paused or resumed: ask now, not in 30 s
-            self.request()
+        if msg.get("type") == "monitoring_state":
+            self._monitoring(msg.get("data"))
             return
         if msg.get("type") != "dashboard_summary":
             return
@@ -70,7 +72,13 @@ class DashboardSummary(QObject):
         if not isinstance(data, dict) or not self._pending or data.get("request_id") != self._pending:
             return
         self._pending, self._received, self._shown = "", self._clock(), True
+        self._monitoring(data)
         self.changed.emit(data)
+
+    def _monitoring(self, data) -> None:
+        paused = data.get("paused") if isinstance(data, dict) else None
+        if isinstance(paused, list):
+            self.monitoring.emit(paused)
 
     def _clear(self) -> None:
         self._pending, self._shown = "", False

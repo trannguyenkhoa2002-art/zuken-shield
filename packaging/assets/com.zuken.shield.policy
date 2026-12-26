@@ -6,8 +6,8 @@
   <action id="com.zuken.shield.respond">
     <description>Run a Shield protective action</description>
     <description xml:lang="vi">Chạy một hành động bảo vệ của Shield</description>
-    <message>Authentication is required to let Shield block an address, stop a process or isolate this computer</message>
-    <message xml:lang="vi">Cần xác thực để Shield chặn địa chỉ, dừng tiến trình hoặc cách ly máy này</message>
+    <message>Authentication is required to let Shield act on this computer or its network: $(command), target $(target), requested by $(program)</message>
+    <message xml:lang="vi">Cần xác thực để Shield tác động lên máy hoặc mạng này: $(command), đích $(target), do $(program) yêu cầu</message>
     <icon_name>shield-monitor</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>
@@ -18,13 +18,25 @@
   <action id="com.zuken.shield.configure">
     <description>Change Shield protection settings</description>
     <description xml:lang="vi">Đổi thiết lập bảo vệ của Shield</description>
-    <message>Authentication is required to pause Shield, silence alerts or change what it trusts</message>
-    <message xml:lang="vi">Cần xác thực để tạm dừng Shield, tắt cảnh báo hoặc đổi những gì nó tin cậy</message>
+    <message>Authentication is required to change Shield settings or what it trusts: $(command), target $(target), requested by $(program)</message>
+    <message xml:lang="vi">Cần xác thực để đổi thiết lập của Shield hoặc những gì nó tin cậy: $(command), đích $(target), do $(program) yêu cầu</message>
     <icon_name>shield-monitor</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zuken.shield.disable">
+    <description>Pause or silence Shield protection</description>
+    <description xml:lang="vi">Tạm dừng hoặc tắt tiếng bảo vệ của Shield</description>
+    <message>Authentication is required because this REDUCES Shield protection: $(command), target $(target), requested by $(program)</message>
+    <message xml:lang="vi">Cần xác thực vì thao tác này LÀM GIẢM bảo vệ của Shield: $(command), đích $(target), do $(program) yêu cầu</message>
+    <icon_name>shield-monitor</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 </policyconfig>

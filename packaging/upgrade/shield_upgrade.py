@@ -293,6 +293,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("OK: the existing database can be upgraded")
             return 3 if problems else 0
         if args.command == "prepare":
+            space = space_problem(args.db)
+            if space:                                # refuse before moving anything
+                raise Refused(space)
             moved = prepare(args.db)
             print(f"earlier backups preserved in {moved}" if moved else "no unregistered backups")
         else:

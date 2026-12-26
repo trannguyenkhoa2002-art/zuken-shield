@@ -321,7 +321,7 @@ class Quarantine:
 class ResponseExecutor:
     """Two-step gate: preview issues a single-use, expiring approval token."""
 
-    def __init__(self, quarantine: Quarantine, token_ttl_s: float = 60.0, privileged_client=None,
+    def __init__(self, quarantine: Quarantine, token_ttl_s: float = 300.0, privileged_client=None,
                  dead_man: "DeadManSwitch | None" = None, event_sink=None) -> None:
         # `event_sink` nhận event khi một response KHÔNG vượt qua kiểm chứng.
         # Không có nó thì thất bại chỉ nằm trong giá trị trả về, và giá trị trả

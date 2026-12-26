@@ -7,6 +7,7 @@ import json
 import uuid
 from pathlib import Path
 
+from shield.common.peer import require_trusted_server
 from shield.privileged.protocol import PrivilegedRequest
 
 
@@ -20,6 +21,7 @@ class PrivilegedClient:
         async def exchange() -> dict:
             reader, writer = await asyncio.open_unix_connection(str(self.path), limit=16 * 1024)
             try:
+                require_trusted_server(writer)
                 writer.write((json.dumps({"request_id": request.request_id, "action": request.action, "params": request.params}) + "\n").encode())
                 await writer.drain()
                 line = await reader.readline()

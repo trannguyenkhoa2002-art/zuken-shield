@@ -1,2 +1,5 @@
 #!/bin/sh
+# Always the agent's database: without write access the command must fail visibly,
+# not work on an empty private one.
+export SHIELD_DB="${SHIELD_DB:-/var/lib/shield/shield.db}"
 exec /opt/shield/.venv/bin/shield-admin "$@"

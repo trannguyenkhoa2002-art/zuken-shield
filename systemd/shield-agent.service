@@ -29,7 +29,8 @@ TimeoutStartSec=300
 User=root
 Group=shield
 RuntimeDirectory=shield
-RuntimeDirectoryMode=0770
+# 0750: the group connects to the socket; only root may replace it.
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 StateDirectory=shield
 # S-19: nhóm `shield` chỉ ĐỌC. Giao diện mở database bằng `mode=ro`; SQLite ánh

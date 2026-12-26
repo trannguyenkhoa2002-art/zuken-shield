@@ -43,7 +43,7 @@ async def refuse_network_target(action: str, params: dict) -> str | None:
                     return f"{address} is an address of this machine"
                 if info.get("broadcast") == str(address):
                     return f"{address} is a broadcast address"
-        for route in await _ip_json("-4", "route", "show", "default"):
+        for route in await _ip_json(f"-{address.version}", "route", "show", "default"):
             hops = [route, *route.get("nexthops", [])]
             if any(hop.get("gateway") == str(address) for hop in hops):
                 return f"{address} is the default gateway"

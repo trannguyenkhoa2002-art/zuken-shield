@@ -73,6 +73,10 @@ install -m 644 "$ROOT_DIR/systemd/shield-agent.service" "$STAGE/lib/systemd/syst
 install -m 644 "$ROOT_DIR/systemd/shield-privileged.service" "$STAGE/lib/systemd/system/shield-privileged.service"
 install -m 644 "$ROOT_DIR/systemd/shield-guardian.service" "$STAGE/lib/systemd/system/shield-guardian.service"
 install -m 644 "$ROOT_DIR/systemd/shield-guardian.timer" "$STAGE/lib/systemd/system/shield-guardian.timer"
+# The separately installed collector (1.0.1) declares /run/shield as 0770.
+install -d "$STAGE/lib/systemd/system/shield-packet-collector.service.d"
+install -m 644 "$ROOT_DIR/systemd/shield-packet-collector.service.d/10-shield-monitor.conf" \
+    "$STAGE/lib/systemd/system/shield-packet-collector.service.d/10-shield-monitor.conf"
 # User unit: thông báo desktop chạy TRONG phiên người dùng (xem shield/notify_bridge.py).
 install -m 644 "$ROOT_DIR/systemd/user/shield-notify.service" "$STAGE/usr/lib/systemd/user/shield-notify.service"
 install -m 644 "$ROOT_DIR/packaging/99-shield.rules" "$STAGE/usr/share/shield/audit/99-shield.rules"

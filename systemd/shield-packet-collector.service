@@ -25,7 +25,7 @@ ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/run/shield
 RuntimeDirectory=shield
-RuntimeDirectoryMode=0770
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 
 # Bề mặt còn lại

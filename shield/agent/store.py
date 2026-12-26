@@ -2759,6 +2759,10 @@ class Store:
         written = (0, 0)
         try:
             with self.conn:
+                # Another thread may be between its UPDATE and its commit: keep that
+                # write even if this transaction is rolled back below.
+                if self.conn.in_transaction:
+                    self.conn.commit()
                 self._insert_event_row(ev)
                 entities, edges = resolve(ev)
                 if entities or edges:

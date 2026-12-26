@@ -35,6 +35,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `shield-notify` made AppArmor deny it the agent socket.
 - A packet collector that is not installed no longer raises "has stopped".
 - The Command Center header says when monitoring is paused.
+- Only root can replace a local Shield socket. Clients check that the privileged
+  helper and the packet collector run as root.
+- Commands that close incidents, decide gray-zone items, merge devices, change the
+  scan schedule or rotate backups also need authentication. Unknown commands are
+  refused. The dialog names the command, target and program; pausing and silencing
+  protection ask every time.
+- A failed package configuration no longer leaves the guardian stopped.
+- `shield-admin` no longer works on an empty private database without saying so.
+- An IPv6 default gateway cannot be blocked either.
 
 ### Added
 

@@ -76,7 +76,7 @@ def default_socket_path() -> Path:
         return Path(env)
 
     prod_candidate = Path("/run/shield/shield.sock")
-    if prod_candidate.parent.exists() and os.access(prod_candidate.parent, os.W_OK):
+    if prod_candidate.parent.exists() and os.access(prod_candidate.parent, os.X_OK):
         return prod_candidate
 
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")

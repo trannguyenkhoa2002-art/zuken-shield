@@ -26,6 +26,7 @@ from shield.agent.collectors.packet_protocol import (MAX_LINE_BYTES, OBSERVATION
                                                      clean_payload)
 from shield.agent.bus import Bus
 from shield.common.models import Event
+from shield.common.peer import require_trusted_server
 
 logger = logging.getLogger("shield.packet_ingest")
 
@@ -123,6 +124,11 @@ async def ingest_loop(event_bus: Bus, *, socket_path: str = SOCKET_PATH,
             continue
         try:
             reader, writer = await asyncio.open_unix_connection(socket_path, limit=MAX_LINE_BYTES)
+            try:
+                require_trusted_server(writer)
+            except PermissionError:
+                writer.close()
+                raise
         except OSError as exc:
             health.connected = False
             health.last_error = f"{type(exc).__name__}: {exc}"

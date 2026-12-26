@@ -1,17 +1,20 @@
 """3.0.0a12: operator authorization, server-derived identity, helper guards, read-only UI database."""
+import ast
 import asyncio
 import os
 import re
 import sqlite3
 import stat
+import struct
 from pathlib import Path
 
 import pytest
 
 from shield.agent import authority
 from shield.agent.authority import (
-    CONFIGURE_COMMANDS, RESPOND_COMMANDS, Decision, PolkitAuthorizer, guarded_command, process_start_time)
+    CONFIGURE_COMMANDS, DISABLE_COMMANDS, OPEN_COMMANDS, RESPOND_COMMANDS, Decision, PolkitAuthorizer, guarded_command, process_start_time)
 from shield.agent.store import DatabaseUnavailableError, Store
+from shield.common.peer import require_trusted_server
 from shield.privileged import guards
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,7 +56,7 @@ def authorizer(code, calls=None):
     return PolkitAuthorizer(runner, pkcheck="/usr/bin/pkcheck")
 
 
-@pytest.mark.parametrize("cmd", sorted(RESPOND_COMMANDS | CONFIGURE_COMMANDS))
+@pytest.mark.parametrize("cmd", sorted(RESPOND_COMMANDS | CONFIGURE_COMMANDS | DISABLE_COMMANDS))
 def test_every_guarded_command_is_refused_without_polkit_and_is_a_real_command(cmd, tmp_path):
     handled, sent, audit = run(authorizer(1), {"cmd": cmd, "request_id": "r", "_peer": peer()}, tmp_path)
     assert handled == []
@@ -103,9 +106,90 @@ def test_no_client_supplied_identity_remains_and_the_socket_uses_the_guard():
 
 def test_policy_file_declares_both_actions_and_always_requires_an_administrator():
     policy = (ROOT / "packaging/assets/com.zuken.shield.policy").read_text(encoding="utf-8")
-    for action in (authority.ACTION_RESPOND, authority.ACTION_CONFIGURE):
+    for action in (authority.ACTION_RESPOND, authority.ACTION_CONFIGURE, authority.ACTION_DISABLE):
         assert f'<action id="{action}">' in policy
     assert set(re.findall(r"<allow_\w+>([^<]+)<", policy)) == {"auth_admin", "auth_admin_keep"}
+
+
+def test_every_command_of_the_agent_is_in_exactly_one_set():
+    tree = ast.parse(AGENT)
+    handler = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "handle_command")
+    handled = set()
+    for node in ast.walk(handler):
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "cmd":
+            handled |= {c.value for c in ast.walk(node.comparators[0])
+                        if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+    sets = (RESPOND_COMMANDS, CONFIGURE_COMMANDS, DISABLE_COMMANDS, OPEN_COMMANDS)
+    assert len(handled) > 70
+    assert handled == set().union(*sets)
+    assert sum(map(len, sets)) == len(handled)
+
+
+def test_an_unknown_command_is_refused(tmp_path):
+    calls: list = []
+    assert run(authorizer(0, calls), {"cmd": "new_command", "_peer": peer()}, tmp_path)[0] == [] and calls == []
+
+
+def test_the_dialog_names_the_command_and_the_target_in_plain_characters(tmp_path):
+    calls: list = []
+    run(authorizer(0, calls), {"cmd": "block_ip", "ip": "192.0.2.9\nOK <b>", "_peer": peer()}, tmp_path)
+    shown = {calls[0][i + 1]: calls[0][i + 2] for i, a in enumerate(calls[0]) if a == "--detail"}
+    assert shown["command"] == "block_ip" and shown["target"] == "192.0.2.9_OK__b_"
+    policy = (ROOT / "packaging/assets/com.zuken.shield.policy").read_text(encoding="utf-8")
+    assert policy.count("$(command)") == policy.count("<message") == policy.count("$(program)")
+
+
+def test_silencing_protection_always_asks_again():
+    policy = (ROOT / "packaging/assets/com.zuken.shield.policy").read_text(encoding="utf-8")
+    assert "auth_admin_keep" not in policy[policy.index('id="com.zuken.shield.disable"'):]
+
+
+def test_one_dialog_at_a_time_and_a_short_queue():
+    async def scenario():
+        running = peak = 0
+        release = asyncio.Event()
+
+        async def runner(_argv):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await release.wait()
+            running -= 1
+            return 0
+        gate = PolkitAuthorizer(runner, pkcheck="/usr/bin/pkcheck")
+        tasks = [asyncio.create_task(gate.authorize("block_ip", peer())) for _ in range(50)]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert (await gate.authorize("block_ip", peer())).allowed, "the queue empties again"
+        return peak, sum(r.allowed for r in results)
+    assert asyncio.run(scenario()) == (1, authority.MAX_WAITING_PER_UID)
+
+
+@pytest.mark.parametrize("uid,ok", [(0, True), (os.geteuid(), True), (os.geteuid() + 1, False)])
+def test_only_root_or_the_same_user_can_be_the_server(uid, ok):
+    class Sock:
+        def getsockopt(self, *_):
+            return struct.pack("3i", 1, uid, 1)
+
+    class Writer:
+        def get_extra_info(self, _name):
+            return Sock()
+    if ok:
+        require_trusted_server(Writer())
+    else:
+        with pytest.raises(PermissionError):
+            require_trusted_server(Writer())
+
+
+def test_only_root_can_replace_a_socket():
+    unit = lambda name: (ROOT / "systemd" / name).read_text(encoding="utf-8")  # noqa: E731
+    assert "RuntimeDirectoryMode=0700" in unit("shield-privileged.service")
+    for name in ("shield-agent.service", "shield-packet-collector.service",
+                 "shield-packet-collector.service.d/10-shield-monitor.conf"):
+        assert "RuntimeDirectoryMode=0750" in unit(name), name
+    assert "10-shield-monitor.conf" in (ROOT / "packaging/build-deb.sh").read_text(encoding="utf-8")
 
 
 # --- helper guards ------------------------------------------------------------------

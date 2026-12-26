@@ -37,6 +37,9 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
     fi
 fi
 
+# Releases before 3.0.0a12 left this directory writable by group shield.
+[ -L /var/lib/shield ] || chmod 0750 /var/lib/shield
+
 echo "==> [shield-monitor] Sao lưu database trước nâng cấp (có thể mất vài phút; giám sát tạm dừng)"
 python3 -I "$TOOL" backup --db "$DB_PATH"
 
