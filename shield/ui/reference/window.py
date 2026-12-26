@@ -49,6 +49,7 @@ class ReferenceWindow(QWidget):
         self.mode = mode
         self.client = client
         self.binding: Any = None        # live.LiveBinding in live mode
+        self.summary: Any = None        # summary.DashboardSummary in live mode
         self.navigator = navigator
         self.setWindowTitle("Zuken Shield — visual prototype (synthetic data)")
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
@@ -109,9 +110,10 @@ class ReferenceWindow(QWidget):
         self.globe.set_callouts_decorative()
         self.globe.setToolTip(t("ref.globe.decorative"))
         self.globe.setAccessibleName(t("ref.globe.decorative"))
-        unavailable, unavailable_tip = t("ref.metric.unavailable"), t("ref.metric.unavailable_tip")
-        for card in self.cards:
-            card.set_unavailable(unavailable, unavailable_tip)
+        unavailable_tip = t("ref.metric.unavailable_tip")
+        self._summary: dict | None = None
+        self._agent_state = "unknown"
+        self._show_summary(None)
         self.timeline.set_unavailable(t("ref.timeline.unavailable"), unavailable_tip)
         self.top_types.set_unavailable(t("ref.types.unavailable"), unavailable_tip)
         self.recent.set_live_mode(tab_tip=t("ref.recent.tab_unavailable"),
@@ -130,12 +132,13 @@ class ReferenceWindow(QWidget):
                     name, t("ref.nav.full_app").format(name=name) if self.navigator.available(name)
                     else t("ref.nav.unavailable").format(name=name))
         self.topbar.gear.setToolTip(t("ref.nav.full_app").format(name="Settings"))
-        self.topbar.bell.setToolTip(t("ref.nav.unavailable").format(name=t("ref.notifications.unavailable")))
-        self.topbar.search.setToolTip(t("ref.search.unavailable"))
-        self.topbar.search.returnPressed.connect(lambda: self._notice(t("ref.search.unavailable")))
+        self.topbar.bell.setToolTip(t("ref.nav.full_app").format(name=t("nav.alerts")))
+        self.topbar.search.setToolTip(t("ref.search.tip"))
+        self.topbar.search.setPlaceholderText(t("ref.search.placeholder"))
+        self.topbar.search.setAccessibleName(t("ref.search.accessible"))
+        self.topbar.search.returnPressed.connect(self._search)
         self.topbar.gear.clicked.connect(lambda: self._navigate("Settings"))
-        self.topbar.bell.clicked.connect(
-            lambda: self._notice(t("ref.nav.unavailable").format(name=t("ref.notifications.unavailable"))))
+        self.topbar.bell.clicked.connect(lambda: self._navigate("Alerts"))
 
         binding = self.binding = LiveBinding(self.client if self.client is not None else _NoClient(), parent=self)
         binding.agent_changed.connect(self._on_agent)
@@ -175,12 +178,43 @@ class ReferenceWindow(QWidget):
 
         sub = detail if (state == "error" and detail) else t(f"ref.agent.{state}_sub") if state != "error" else ""
         self.topbar.set_agent_state(state, t(f"ref.agent.{state}"), sub, t("ref.agent.tooltip"))
+        self._agent_state = state
+        self._show_health()
+
+    def attach_summary(self, source) -> None:
+        """Live counts for the cards (`summary.DashboardSummary`); retired with this window."""
+        self.summary = source
+        source.changed.connect(self._show_summary)
+
+    def _show_summary(self, data) -> None:
+        """Cards from the agent's counts; an item without a number stays unavailable."""
+        from shield.ui.i18n import t
+
+        self._summary = data if isinstance(data, dict) else None
+        counts = self._summary or {}
+        opened = counts.get("incidents_open")
+        captions = (("events", t("ref.metric.today")), ("alerts", t("ref.metric.today")),
+                    ("incidents_total", t("ref.metric.open").format(count=opened)))
+        for card, (key, caption) in zip(self.cards, captions, strict=True):
+            value = counts.get(key)
+            if isinstance(value, int) and (key != "incidents_total" or isinstance(opened, int)):
+                card.set_measured(f"{value:,}", caption, t(f"ref.metric.{key}_tip"))
+            else:
+                card.set_unavailable(t("ref.metric.unavailable"), t("ref.metric.unavailable_tip"))
+        self._show_health()
+
+    def _show_health(self) -> None:
+        from shield.ui.i18n import t
+
+        state = self._agent_state
+        database = (self._summary or {}).get("database")
+        database = database if database in ("healthy", "failed") else "unknown"
         colours = {"connected": "#2fe3c6", "disconnected": "#f4615f", "error": "#f4615f"}
         agent_tip = {"connected": t("ref.health.agent.connected")}.get(
             state, t("ref.health.agent.down") if state in ("disconnected", "error") else t("ref.health.agent.unknown"))
         self.health.set_live(
-            [colours.get(state, ""), "", "", "#2fe3c6"],
-            [agent_tip, t("ref.health.unknown_item").format(name="Database"),
+            [colours.get(state, ""), {"healthy": "#2fe3c6", "unknown": ""}.get(database, "#f4615f"), "", "#2fe3c6"],
+            [agent_tip, t(f"ref.health.database.{database}"),
              t("ref.health.unknown_item").format(name="Audit"), t("ref.health.ui_running")],
             t("ref.health.unmeasured"))
 
@@ -191,6 +225,11 @@ class ReferenceWindow(QWidget):
             self.navigator.open_page(name)
         else:
             self._notice(t("ref.nav.unavailable").format(name=name))
+
+    def _search(self) -> None:
+        text = self.topbar.search.text().strip()
+        if text and self.navigator is not None:
+            self.navigator.open_search(text)
 
     def _open_explorer(self, event_id: str) -> None:
         if self.navigator is not None:
@@ -233,6 +272,8 @@ class ReferenceWindow(QWidget):
             self._retired = True
             if self.binding is not None:
                 self.binding.retire()
+            if self.summary is not None:
+                self.summary.retire()
             if self.navigator is not None and hasattr(self.navigator, "close"):
                 self.navigator.close()
             if self.client is not None and hasattr(self.client, "stop"):

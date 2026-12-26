@@ -340,6 +340,10 @@ class TopBar(QWidget):
     # frameless window drag
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            # The window system moves the window: Wayland ignores move() from the client.
+            handle = self.window().windowHandle()
+            if handle is not None and not self.window().isMaximized() and handle.startSystemMove():
+                return
             self._drag = event.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -484,11 +488,19 @@ class StatCard(Panel):
         self.stat = stat
         self.setAccessibleName(f"{stat.title}: {stat.value} (synthetic)")
         self._unavailable: str | None = None
+        self._measured = "—"
+
+    def set_measured(self, value: str, caption: str, tooltip: str) -> None:
+        """A number counted by the agent. No trend and no bars: neither is measured."""
+        self.set_unavailable(caption, tooltip)
+        self._measured = value
+        self.setAccessibleName(f"{self.stat.title}: {value}, {caption}")
 
     def set_unavailable(self, caption: str, tooltip: str) -> None:
         """Stage B1: no authoritative source yet → "—" and a caption, never a
         sample number and never a zero."""
         self._unavailable = caption
+        self._measured = "—"
         self.setToolTip(tooltip)
         self.setAccessibleName(f"{self.stat.title}: {caption}")
         self.update()
@@ -557,12 +569,15 @@ class StatCard(Panel):
         p.setPen(QColor(tk.TEXT_SOFT))
         p.setFont(font(14.5, 400))
         p.drawText(QRectF(75, 14, 200, 22), Qt.AlignmentFlag.AlignVCenter, st.title)
-        p.setPen(QColor(tk.TEXT_FAINT))
+        measured = self._measured != "—"
+        value_colour = "#ff8a6a" if st.accent == "red" else "#f2f7fb"
+        p.setPen(QColor(value_colour if measured else tk.TEXT_FAINT))
         p.setFont(font(28, 600))
-        p.drawText(QRectF(75, 35, 60, 40), Qt.AlignmentFlag.AlignVCenter, "—")
+        width = QFontMetrics(p.font()).horizontalAdvance(self._measured) if measured else 28
+        p.drawText(QRectF(75, 35, width + 32, 40), Qt.AlignmentFlag.AlignVCenter, self._measured)
         p.setPen(QColor(tk.TEXT_DIM))
         p.setFont(font(12.5, 500))
-        p.drawText(QRectF(118, 44, self.width() - 134, 24), Qt.AlignmentFlag.AlignVCenter,
+        p.drawText(QRectF(90 + width, 44, self.width() - 106 - width, 24), Qt.AlignmentFlag.AlignVCenter,
                    self._unavailable or "")
 
 
@@ -639,8 +654,9 @@ class HealthPanel(Panel):
         p.setPen(Qt.PenStyle.NoPen)
         for i, colour in enumerate(self._live or []):
             y = 50 + i * 23
-            p.setBrush(QColor(tk.CYAN_BRIGHT))
-            p.drawEllipse(QPointF(156, y), 4.2, 4.2)
+            # Bullet only: a status colour here would read as "healthy".
+            p.setBrush(QColor(tk.TEXT_FAINT))
+            p.drawEllipse(QPointF(156, y), 3.0, 3.0)
             if colour:
                 p.setBrush(QColor(colour))
                 p.drawEllipse(QPointF(281, y), 4.2, 4.2)

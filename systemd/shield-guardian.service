@@ -15,7 +15,7 @@ StateDirectory=shield
 # phải tạo — nên UI không đọc nổi database, kể cả chỉ để SELECT. Agent tự
 # chmod lại sau khi chạy KHÔNG cứu được: lúc agent tắt thì quyền mất theo.
 # Cùng một cái bẫy đã ghi chú cho RuntimeDirectory phía trên.
-StateDirectoryMode=0770
+StateDirectoryMode=0750
 
 ExecStart=/opt/shield/.venv/bin/shield-guardian
 

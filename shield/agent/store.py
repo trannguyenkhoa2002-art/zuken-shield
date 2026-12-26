@@ -159,6 +159,10 @@ INCOMPLETE_PUBLICATION_STATUSES = ("indeterminate", "published_unregistered", "p
 VERIFIED_COPY_MAX_AGE_S = 48 * 3600
 
 SCHEMA_VERSION = 11
+# S-19: readable by group `shield`, writable only by the agent.
+STATE_DIRECTORY_MODE = 0o750
+DATABASE_MODE = 0o640
+BACKUP_DIRECTORY_MODE = 0o700
 CONFIG_SCHEMA_VERSION = 1
 
 
@@ -257,7 +261,7 @@ def _check_trusted_directory(fd: int, label: str, *, ancestor: bool, filesystem_
     * ANCESTORS of the trusted state root must not be writable by group/others
       unless the sticky bit is set (e.g. `/tmp`), so nobody else can rename them;
     * the trusted root and directories below it must not be world-writable. Group
-      write IS allowed there: the deployed state directory is `0770 root:shield`
+      write IS allowed there: the state directory of releases before 3.0.0a12 is `0770 root:shield`
       (StateDirectoryMode). That group's write access is the open P0 S-19 issue
       (Task 085); the writer stays safe against it because every component is
       opened no-follow and owner-checked, temporary names are random and O_EXCL,
@@ -1047,7 +1051,10 @@ class Store:
                  # Task 082-C-R2: absolute `time.monotonic()` end of the shared start-up
                  # storage budget, set by the agent from its own process start. Without it,
                  # a Store that may migrate or recover starts the budget at construction.
-                 startup_deadline: float | None = None) -> None:
+                 startup_deadline: float | None = None,
+                 # S-19: the desktop UI. No write is possible on this connection, no file or
+                 # directory is created, and no permission is changed.
+                 read_only: bool = False) -> None:
         """`recover_corrupt=True` là chế độ của agent nền (mục B3 kế hoạch 1.1).
 
         Mặc định vẫn là TỪ CHỐI mở DB hỏng và giữ nguyên file — công cụ dòng
@@ -1056,6 +1063,9 @@ class Store:
         crash-loop và máy mất hẳn giám sát — mới bật cờ này.
         """
         self.path = path or default_db_path()
+        self.read_only = read_only
+        if read_only and (recover_corrupt or allow_migration):
+            raise ValueError("a read-only Store can neither recover nor migrate")
         self._audit_key = os.environ.get("SHIELD_AUDIT_HMAC_KEY", "").encode()
         self._health_touch: dict[str, float] = {}
         self.recovery: dict | None = None
@@ -1077,7 +1087,8 @@ class Store:
             "budget_s": startup_storage_budget_seconds(), "operations": [],
             "remaining_at_open_s": (round(startup_deadline - time.monotonic(), 3)
                                     if startup_deadline is not None else None)}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(self.recovery_marker_path(self.path)):
             # Task 082-C-R1: an earlier start began a corruption recovery and did not
             # finish it. Checked BEFORE anything opens the path (that would create a new
@@ -1095,8 +1106,15 @@ class Store:
             # journal is not "new": it is a database whose state is unknown. Refused
             # before SQLite opens it (opening could replay or reset the sidecar).
             self._refuse_orphaned_sidecars()
-        self.conn = _ThreadSafeConnection(
-            sqlite3.connect(self.path, check_same_thread=False, timeout=STARTUP_BUSY_TIMEOUT_S))
+        if read_only:
+            if not existed:
+                raise DatabaseUnavailableError(f"no Shield database at {self.path} yet")
+            self.conn = _ThreadSafeConnection(sqlite3.connect(
+                f"{self.path.absolute().as_uri()}?mode=ro", uri=True, check_same_thread=False,
+                timeout=STARTUP_BUSY_TIMEOUT_S))
+        else:
+            self.conn = _ThreadSafeConnection(
+                sqlite3.connect(self.path, check_same_thread=False, timeout=STARTUP_BUSY_TIMEOUT_S))
         if existed:
             try:
                 ok, message = self._startup_integrity(deep=not defer_integrity)
@@ -1134,7 +1152,8 @@ class Store:
         if not new_file:
             self.conn.execute("PRAGMA foreign_keys=ON;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
-            self.conn.execute("PRAGMA journal_mode=WAL;")
+            if not read_only:
+                self.conn.execute("PRAGMA journal_mode=WAL;")
             # NORMAL, không FULL: với WAL, database vẫn luôn nhất quán; thứ đổi là
             # mất điện có thể làm mất vài giao dịch CUỐI. Đo trên máy thật
             # (30/09/2026): FULL fsync ở mọi commit, 3,7 ms/commit, ~2,4 commit
@@ -2107,25 +2126,13 @@ class Store:
         return ok, "ok" if ok else "; ".join(rows[:10])
 
     def _share_directory_with_group(self, directory: Path) -> None:
-        """Cho thư mục này CÙNG nhóm và cùng quyền nhóm với thư mục database.
+        """`backups/`: same group as the state directory, but private to the agent.
 
-        `/var/lib/shield` là `drwxrwx--- root:shield` và file database là
-        `-rw-rw---- root:shield` — mô hình quyền cố ý cho thành viên nhóm
-        `shield` dùng được. Nhưng thư mục `backups/` do một lượt chạy root tạo
-        ra với umask mặc định lại thành `drwx------ root:root`, và không có
-        chỗ nào sửa lại.
-
-        Hậu quả cụ thể đã xảy ra: một thành viên nhóm `shield` GHI ĐƯỢC
-        database nhưng KHÔNG ghi được bản sao lưu của nó, nên mọi lượt nâng
-        cấp schema chết ở bước sao lưu với `sqlite3.OperationalError: unable to
-        open database file` — một thông báo không nói gì về quyền.
-
-        `chmod` một mình không đủ với thư mục root vừa tạo: nhóm của nó là
-        nhóm chính của tiến trình tạo (root), không phải nhóm của thư mục cha.
-        Phải đặt lại nhóm trước.
-
-        Chỉ chủ sở hữu (agent chạy root) làm được; tiến trình khác nuốt lỗi và
-        đi tiếp, đúng như `_fix_group_permissions`.
+        S-19: the desktop session (group `shield`) must not be able to replace,
+        rename or add backups - they are what a recovery trusts. Only the agent
+        (root) changes the schema and therefore only the agent needs this
+        directory; a member of the group reads history through the read-only
+        database connection. Only the owner succeeds here; others are ignored.
         """
         try:
             parent_gid = self.path.parent.stat().st_gid
@@ -2134,12 +2141,7 @@ class Store:
         except OSError:
             pass
         try:
-            # 1770: sticky bit là phần có chủ đích. Mở quyền ghi cho nhóm nghĩa
-            # là thành viên nhóm xoá được file của người khác trong thư mục —
-            # với thư mục chứa bản sao lưu thì không chấp nhận được. Cùng một
-            # mode với `packaging/debian/preinst`, để hai bên không đè lẫn nhau
-            # ở mỗi lần cài rồi mỗi lần khởi động.
-            os.chmod(directory, 0o1770)
+            os.chmod(directory, BACKUP_DIRECTORY_MODE)
         except OSError:
             pass
 
@@ -2683,26 +2685,20 @@ class Store:
         }
 
     def _fix_group_permissions(self) -> None:
-        """Agent chạy root tạo file DB lần đầu ở /var/lib/shield — mặc định
-        chỉ owner (root) ghi được. UI (user thường, cùng group 'shield')
-        cũng phải mở được đúng file này: không chỉ để ĐỌC, mà SQLite ở chế
-        độ WAL bắt buộc mọi bên — kể cả reader — mở file `-shm` ở chế độ
-        đọc/ghi để giữ read-lock (đây là yêu cầu kỹ thuật của SQLite, không
-        phải sơ suất). Thiếu bước này, UI kiểm tra os.access(W_OK) thất bại
-        và ÂM THẦM chuyển sang dùng 1 file DB khác (rỗng) ở
-        ~/.local/share/shield/ — đây chính là bug "UI không thấy thiết bị
-        nào dù agent đã quét ra" đã gặp.
+        """S-19: group `shield` may READ the evidence database and nothing more.
 
-        Chỉ agent (root, chủ sở hữu file) chmod thành công; nếu Store() này
-        là của UI (không sở hữu file) thì OSError bị nuốt và bỏ qua — không
-        cần làm gì vì agent đã lo việc này trước khi UI kịp kết nối."""
+        Earlier releases made the directory, the database, `-wal` and `-shm`
+        group-writable because "a WAL reader must write -shm". It does not have
+        to: SQLite maps an existing `-shm` read-only for a `mode=ro` connection
+        (`Store(read_only=True)`), while the agent keeps the database open. A
+        group-writable database let any process of the desktop user rewrite
+        alerts, the audit log and the forensic ledger without the agent.
+
+        Only the owner (the agent) succeeds; other processes are ignored."""
         try:
-            os.chmod(self.path.parent, 0o770)
+            os.chmod(self.path.parent, STATE_DIRECTORY_MODE)
         except OSError:
             pass
-        # `backups/` cũng thuộc mô hình quyền này. Bỏ sót nó nghĩa là thành
-        # viên nhóm `shield` ghi được database mà không ghi được bản sao lưu
-        # của nó — và lượt nâng cấp schema chết ở bước sao lưu.
         backups = self.path.parent / "backups"
         if backups.is_dir():
             self._share_directory_with_group(backups)
@@ -2710,7 +2706,7 @@ class Store:
             p = Path(str(self.path) + suffix)
             if p.exists():
                 try:
-                    os.chmod(p, 0o660)
+                    os.chmod(p, DATABASE_MODE)
                 except OSError:
                     pass
 

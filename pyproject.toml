@@ -1,6 +1,6 @@
 [project]
 name = "shield"
-version = "3.0.0a11"
+version = "3.0.0a12"
 description = "Zuken Shield — privacy-first Linux endpoint and local-network defense platform"
 authors = [{name = "Zuken"}]
 requires-python = ">=3.10"
@@ -59,6 +59,7 @@ include = ["shield*"]
 [tool.setuptools.package-data]
 "shield.rules" = ["*.json"]
 "shield.assessment" = ["*.json"]
+"shield.ui.reference" = ["assets/*"]
 
 [tool.setuptools.data-files]
 "share/shield/systemd" = ["systemd/*.service", "systemd/*.timer"]

@@ -32,13 +32,10 @@ RuntimeDirectory=shield
 RuntimeDirectoryMode=0770
 RuntimeDirectoryPreserve=yes
 StateDirectory=shield
-# 0770 chứ KHÔNG để mặc định 0755: systemd áp lại quyền thư mục này mỗi
-# lần service khởi động. Để mặc định thì UI (chạy bằng user thường, group
-# shield) không tạo được file -wal/-shm mà SQLite ở chế độ WAL bắt buộc
-# phải tạo — nên UI không đọc nổi database, kể cả chỉ để SELECT. Agent tự
-# chmod lại sau khi chạy KHÔNG cứu được: lúc agent tắt thì quyền mất theo.
-# Cùng một cái bẫy đã ghi chú cho RuntimeDirectory phía trên.
-StateDirectoryMode=0770
+# S-19: nhóm `shield` chỉ ĐỌC. Giao diện mở database bằng `mode=ro`; SQLite ánh
+# xạ -shm có sẵn ở chế độ chỉ đọc nên không cần quyền ghi thư mục. 0770 trước đây
+# cho mọi tiến trình của người dùng sửa được alert, audit log và forensic ledger.
+StateDirectoryMode=0750
 
 # Bật đủ 4 collector (giai đoạn 1-4). Bỏ cờ nào nếu không cần — ví dụ máy
 # không có card Wi-Fi riêng thì vẫn giữ nguyên (giai đoạn 6 Wi-Fi là tuỳ chọn,
@@ -91,10 +88,9 @@ Environment=SHIELD_PCAP_DIR=/var/lib/shield/pcaps
 Environment=SHIELD_SNAPSHOT_DIR=/var/lib/shield/snapshots
 Environment=SHIELD_QUARANTINE_DIR=/var/lib/shield/quarantine
 Environment=SHIELD_HELPER_SOCK=/run/shield-helper/helper.sock
-# Siết thêm ngoài group `shield`: chỉ các UID liệt kê ở đây mới nối được
-# socket agent (root luôn được phép). Bỏ trống = giữ hành vi cũ, mọi thành
-# viên group `shield` nối được — mà nối được nghĩa là chạy được response
-# (block_ip/stop_process bằng root). Xem docs/OPERATIONS.md.
+# Thành viên group `shield` nối được socket và ĐỌC. Lệnh đổi trạng thái (chặn IP,
+# dừng tiến trình, tạm dừng giám sát...) còn phải được polkit xác thực quản trị viên
+# (shield/agent/authority.py). Biến dưới đây siết thêm: chỉ các UID này nối được.
 #Environment=SHIELD_IPC_ALLOWED_UIDS=1000
 # Giới hạn địa chỉ bind của tarpit. Bỏ trống = 0.0.0.0 (đúng cho máy LAN);
 # đặt IP LAN cụ thể nếu máy có địa chỉ public.

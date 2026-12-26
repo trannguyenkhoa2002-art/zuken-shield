@@ -5,7 +5,29 @@ and is not reproduced here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] — internal package version `3.0.0a11`
+## [Unreleased] — internal package version `3.0.0a12`
+
+### Changed in 3.0.0a12
+
+- `shield` opens the Command Center on live agent data. `shield --classic` opens
+  the full window directly. The cards show counts from the agent, or "not available".
+- The header search and the bell open the existing evidence search and alerts.
+- State-changing IPC commands need administrator authentication (polkit). Reading
+  does not. The audit log records the kernel-reported identity of the caller.
+- The privileged helper refuses to block this machine, its default gateway,
+  loopback, broadcast and multicast, and to stop protected system services.
+- Group `shield` can read the database but no longer write it; the UI opens it
+  read-only. `backups/` is private to the agent.
+- Upgrades are refused before anything stops if disk space, schema, a pending
+  recovery or unregistered backups make them unsafe. The pre-upgrade copy is
+  integrity-checked and recorded. Earlier unregistered backups are kept in
+  `backups/legacy-<time>/` by `upgrade.sh`.
+- New dependencies: `python3-numpy`, `python3-pyside6.qtsvg`.
+
+### Fixed in 3.0.0a12
+
+- The size cap no longer counts the write-ahead log. In 3.0.0a11 a large WAL made
+  the agent delete 50,000 old events a minute without freeing space (Task 081).
 
 ### Added
 

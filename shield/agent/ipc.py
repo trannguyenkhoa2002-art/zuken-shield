@@ -37,6 +37,8 @@ from collections import deque
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from shield.agent.authority import process_start_time
+
 logger = logging.getLogger("shield.ipc")
 
 CommandHandler = Callable[[dict], Awaitable[None]]
@@ -51,9 +53,8 @@ def allowed_uids() -> set[int] | None:
     """UID được phép nối socket agent, đọc từ SHIELD_IPC_ALLOWED_UIDS.
 
     Mặc định (không đặt biến) giữ nguyên mô hình cũ: ai có quyền ghi lên
-    socket đều nối được, tức mọi thành viên group `shield`. Đó là ranh giới
-    tin cậy tương đương admin vì client nối được có thể chạy response
-    (block_ip / stop_process chạy root qua helper) — xem docs/OPERATIONS.md.
+    socket đều nối được, tức mọi thành viên group `shield`. Nối được chỉ cho
+    quyền ĐỌC: lệnh đổi trạng thái còn cần polkit (xem authority.py).
     Khi cần siết trên máy nhiều người dùng, đặt biến này thành danh sách UID
     ngăn cách bằng dấu phẩy; lúc đó peer ngoài danh sách bị từ chối ngay
     (root vẫn luôn được phép, nếu không agent tự khoá chính mình).
@@ -157,7 +158,9 @@ class IpcServer:
             await writer.wait_closed()
             return
         client_id = uuid.uuid4().hex
-        peer = {"client_id": client_id, "pid": pid, "uid": uid, "gid": gid}
+        # Start time now, at connect: a later PID reuse cannot inherit an authorization.
+        peer = {"client_id": client_id, "pid": pid, "uid": uid, "gid": gid,
+                "start_time": process_start_time(pid)}
         recent_commands: deque[float] = deque()
         seen_requests: set[str] = set()
         request_order: deque[str] = deque(maxlen=2048)

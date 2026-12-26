@@ -6,11 +6,15 @@
 # của chính Shield bằng `--no-index`, không truy cập PyPI. Các dependency lớn
 # như PyQt6/scapy được APT giải quyết trước khi postinst chạy.
 set -euo pipefail
+umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="$ROOT_DIR/packaging"
 OUT_DIR="$ROOT_DIR/dist"
 STAGE="$(mktemp -d)"
+# Same commit, same bytes: file times come from the commit, not from the build.
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT_DIR" log -1 --format=%ct 2>/dev/null || date +%s)}"
+export SOURCE_DATE_EPOCH
 chmod 755 "$STAGE"  # mktemp -d mặc định 0700 — tránh dpkg-deb/lintian phàn nàn quyền thư mục gốc gói
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -36,6 +40,7 @@ install -d "$STAGE/usr/share/icons/hicolor/scalable/apps"
 install -d "$STAGE/usr/share/doc/${PKG_NAME}"
 install -d "$STAGE/usr/share/shield/audit"
 install -d "$STAGE/usr/share/shield/scripts"
+install -d "$STAGE/usr/share/polkit-1/actions"
 
 # Mã nguồn — loại cache/venv/egg-info, không cần trong .deb.
 rsync -a \
@@ -95,6 +100,11 @@ sed "s/VERSION_PLACEHOLDER/${VERSION}/; s/Architecture: amd64/Architecture: ${AR
 install -m 755 "$PKG_DIR/debian/postinst" "$STAGE/DEBIAN/postinst"
 install -m 755 "$PKG_DIR/debian/preinst" "$STAGE/DEBIAN/preinst"
 install -m 755 "$PKG_DIR/debian/postrm" "$STAGE/DEBIAN/postrm"
+# Runs from the control archive: preinst needs it before any file is unpacked.
+install -m 755 "$PKG_DIR/upgrade/shield_upgrade.py" "$STAGE/DEBIAN/shield-upgrade"
+install -m 755 "$PKG_DIR/upgrade/shield_upgrade.py" "$STAGE/usr/share/shield/scripts/shield-upgrade.py"
+install -m 644 "$PKG_DIR/assets/com.zuken.shield.policy" "$STAGE/usr/share/polkit-1/actions/com.zuken.shield.policy"
+(cd "$STAGE" && find opt usr lib -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 
 # Kích thước cài đặt (Installed-Size, KB) — không bắt buộc nhưng lintian
 # sạch hơn nếu có.
@@ -102,6 +112,7 @@ SIZE_KB="$(du -sk "$STAGE" --exclude=DEBIAN | cut -f1)"
 sed -i "/^Description:/i Installed-Size: ${SIZE_KB}" "$STAGE/DEBIAN/control"
 
 mkdir -p "$OUT_DIR"
+find "$STAGE" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 fakeroot dpkg-deb --build --root-owner-group "$STAGE" "$DEB_FILE"
 
 echo "==> Xong: $DEB_FILE"

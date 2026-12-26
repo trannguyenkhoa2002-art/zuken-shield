@@ -60,6 +60,8 @@ from shield.agent.detectors.local_log import LocalLogDetector
 from shield.agent.detectors.mitm import BASELINE_GW_IP, BASELINE_GW_MAC, MitmDetector
 from shield.agent.detectors.portscan import PortscanDetector
 from shield.agent.detectors.unknown_device import UnknownDeviceDetector
+from shield.agent.dashboard import bounded_since, summary as dashboard_summary
+from shield.agent.authority import default_authorizer, guarded_command
 from shield.agent.ipc import IpcServer
 from shield.agent.livestats import RATE_WINDOW_S, LiveStats, idle_sources
 from shield.ai.audit import InvestigationAudit
@@ -2822,6 +2824,14 @@ async def handle_command(
         )
         await ipc.send_to(client_id, "health_status", {**health_status, "request_id": request_id, "ts": time.time()})
 
+    elif cmd == "dashboard_summary_now":
+        now_ts = time.time()
+        since = bounded_since(msg.get("since"), now_ts)
+        counts = await asyncio.to_thread(dashboard_summary, Path(store.path).absolute(), since)
+        integrity, _detail, _value = await asyncio.to_thread(store.integrity_health)
+        await ipc.send_to(client_id, "dashboard_summary", {
+            "request_id": request_id, "since": since, "ts": now_ts, "database": integrity, **counts})
+
     elif cmd == "assessment_run_default":
         # Only the bundled, reviewed local-only profile is exposed over IPC.
         # Custom profiles stay in the explicit shield-assess CLI workflow.
@@ -2967,7 +2977,7 @@ async def handle_command(
         action = str(msg.get("action", ""))
         params = msg.get("params", {}) if isinstance(msg.get("params"), dict) else {}
         token, result = await response_executor.preview(action, params, owner=principal)
-        store.add_audit_log("response_preview", {"action": action, "params": params}, result.message)
+        store.add_audit_log("response_preview", {"action": action, "params": params, "principal": principal}, result.message)
         await ipc.send_to(client_id, "response_result", {**result.__dict__, "phase": "preview", "token": token, "request_id": request_id})
 
     elif cmd == "response_execute":
@@ -2975,7 +2985,7 @@ async def handle_command(
         params = msg.get("params", {}) if isinstance(msg.get("params"), dict) else {}
         token = str(msg.get("token", ""))
         result = await response_executor.execute(token, action, params, owner=principal)
-        store.add_audit_log("response_execute", {"action": action, "params": params}, result.message)
+        store.add_audit_log("response_execute", {"action": action, "params": params, "principal": principal}, result.message)
         await ipc.send_to(client_id, "response_result", {**result.__dict__, "phase": "execute", "token": None, "request_id": request_id})
 
     elif cmd == "analyze_alerts":
@@ -3000,13 +3010,13 @@ async def handle_command(
         job_id = str(msg.get("job_id", ""))[:80]
         try:
             if cmd == "response_approve":
-                await executor.approve(job_id, actor=str(msg.get("principal") or "operator"))
+                await executor.approve(job_id, actor=principal)
                 await asyncio.to_thread(_run_response_job, executor, job_id)
             elif cmd == "response_deny":
-                await executor.deny(job_id, actor=str(msg.get("principal") or "operator"),
+                await executor.deny(job_id, actor=principal,
                                     reason=str(msg.get("reason", ""))[:200])
             elif cmd == "response_rollback":
-                await executor.rollback(job_id, actor=str(msg.get("principal") or "operator"),
+                await executor.rollback(job_id, actor=principal,
                                         reason="người vận hành yêu cầu gỡ")
         except (TransitionError, ValueError) as exc:
             logger.warning("Thao tác phản ứng %s trên %s bị từ chối: %s", cmd, job_id, exc)
@@ -3031,7 +3041,7 @@ async def handle_command(
             os.environ[RESPONSE_KILL_SWITCH_ENV] = "1" if enabled else "0"
             store.set_baseline("response_kill_switch", "1" if enabled else "0")
             store.add_audit_log("set_response_kill_switch", {"enabled": enabled},
-                                "principal=" + str(msg.get("principal") or "operator"))
+                                "principal=" + principal)
             logger.warning("Công tắc dừng phản ứng: %s",
                            "BẬT (không hành động nào được áp)" if enabled else "tắt")
         await ipc.broadcast("response_kill_switch",
@@ -3050,7 +3060,7 @@ async def handle_command(
             # toàn quên mất mình đang bật là một công tắc không dùng được.
             store.set_baseline("ai_kill_switch", "1" if enabled else "0")
             store.add_audit_log("set_ai_kill_switch", {"enabled": enabled},
-                                "principal=" + str(msg.get("principal") or "operator"))
+                                "principal=" + principal)
             logger.warning("Kill switch AI: %s", "BẬT (mọi tool bị chặn)" if enabled else "tắt")
         await ipc.broadcast("ai_kill_switch", {"enabled": ai_tools_killed()})
     elif cmd in {"chat_open", "chat_send", "chat_history"}:
@@ -3260,7 +3270,7 @@ async def handle_command(
     elif cmd == "block_ip":
         ip = str(msg.get("ip", ""))
         ok, outcome = await run_privileged_action(privileged_client, "block_ip", {"ip": ip})
-        store.add_audit_log("block_ip", {"ip": ip}, outcome)
+        store.add_audit_log("block_ip", {"ip": ip, "principal": principal}, outcome)
         if ok:
             store.record_block("ip", ip, ttl_hours=24)
             await ipc.broadcast("blocks_updated", {"blocks": store.list_active_blocks()})
@@ -3269,7 +3279,7 @@ async def handle_command(
     elif cmd == "unblock_ip":
         ip = str(msg.get("ip", ""))
         ok, outcome = await run_privileged_action(privileged_client, "unblock_ip", {"ip": ip})
-        store.add_audit_log("unblock_ip", {"ip": ip}, outcome)
+        store.add_audit_log("unblock_ip", {"ip": ip, "principal": principal}, outcome)
         if ok:
             store.remove_block("ip", ip)
             await ipc.broadcast("blocks_updated", {"blocks": store.list_active_blocks()})
@@ -3278,7 +3288,7 @@ async def handle_command(
     elif cmd == "block_mac":
         mac = str(msg.get("mac", "")).lower()
         ok, outcome = await run_privileged_action(privileged_client, "block_mac", {"mac": mac})
-        store.add_audit_log("block_mac", {"mac": mac}, outcome)
+        store.add_audit_log("block_mac", {"mac": mac, "principal": principal}, outcome)
         if ok:
             store.record_block("mac", mac, ttl_hours=24)
             await ipc.broadcast("blocks_updated", {"blocks": store.list_active_blocks()})
@@ -3287,7 +3297,7 @@ async def handle_command(
     elif cmd == "unblock_mac":
         mac = str(msg.get("mac", "")).lower()
         ok, outcome = await run_privileged_action(privileged_client, "unblock_mac", {"mac": mac})
-        store.add_audit_log("unblock_mac", {"mac": mac}, outcome)
+        store.add_audit_log("unblock_mac", {"mac": mac, "principal": principal}, outcome)
         if ok:
             store.remove_block("mac", mac)
             await ipc.broadcast("blocks_updated", {"blocks": store.list_active_blocks()})
@@ -4399,12 +4409,14 @@ async def main_async(args: argparse.Namespace) -> None:
     # file của Store (Sprint 5) — không bao giờ trên vòng lặp này.
     # Luồng worker chỉ được tạo ở truy vấn đầu tiên.
     query_service = InvestigationQueryService(read_only_connector(store.path))
+    authorizer = default_authorizer()
     ipc = IpcServer(
-        on_command=lambda msg: handle_command(
-            msg, store, own_iface, traffic_manager, event_bus, ipc, tarpit_manager, response_executor,
-            privileged_client, health_status, monitoring, syslog_collector, ingest_server,
-            exporter_box, live, query_service=query_service,
-        )
+        on_command=lambda msg: guarded_command(
+            msg, lambda m: handle_command(
+                m, store, own_iface, traffic_manager, event_bus, ipc, tarpit_manager, response_executor,
+                privileged_client, health_status, monitoring, syslog_collector, ingest_server,
+                exporter_box, live, query_service=query_service,
+            ), store=store, ipc=ipc, authorizer=authorizer)
     )
     traffic_manager.ipc = ipc
     notifier.set_desktop_relay(ipc.send_desktop_notification)

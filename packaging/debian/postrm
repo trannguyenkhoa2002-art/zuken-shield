@@ -5,6 +5,12 @@
 set -e
 
 case "$1" in
+    abort-upgrade|abort-install)
+        # preinst refused or failed: the previous release is still installed.
+        if [ -d /run/systemd/system ] && [ -e /opt/shield/.venv/bin/python ]; then
+            systemctl start shield-privileged.service shield-agent.service shield-guardian.timer || true
+        fi
+        ;;
     remove)
         if command -v systemctl >/dev/null; then
             systemctl disable --now shield-guardian.timer shield-agent.service shield-privileged.service 2>/dev/null || true
@@ -18,7 +24,7 @@ case "$1" in
             systemctl --global disable shield-notify.service 2>/dev/null || true
             systemctl daemon-reload || true
         fi
-        rm -rf /opt/shield/.venv
+        rm -rf /opt/shield/.venv /opt/shield/build /opt/shield/shield.egg-info
         echo "Đã gỡ Shield. Dữ liệu đã ghi (DB/alert/pcap/snapshot) tại"
         echo "/var/lib/shield vẫn còn — tự xoá tay nếu muốn:"
         echo "  sudo rm -rf /var/lib/shield"

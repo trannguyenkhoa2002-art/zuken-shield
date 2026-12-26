@@ -29,7 +29,8 @@ def test_deb_installs_both_services_and_offline_python_code():
     stop_line = next(line for line in preinst.splitlines() if "systemctl stop" in line)
     assert "shield-agent.service" in stop_line
     assert "shield-privileged.service" in stop_line
-    assert "source.backup(target)" in preinst
+    # 3.0.0a12: the verified, recorded copy (tests/test_upgrade_tool.py).
+    assert '"$TOOL" backup --db "$DB_PATH"' in preinst
     assert "is-active --quiet shield-privileged.service shield-agent.service" in postinst
     # pyproject.toml references these paths while postinst builds an offline
     # wheel from /opt/shield, so all of them must be staged in that source tree.
@@ -171,15 +172,13 @@ def test_the_vm_smoke_script_checks_the_new_1_1_surface():
     assert "shield-guardian" in smoke
 
 
-def test_state_directory_is_group_writable():
-    """UI đọc database bằng user thường; WAL bắt buộc tạo được -wal/-shm.
+def test_state_directory_is_group_readable_but_not_writable():
+    """S-19 (3.0.0a12): the desktop group reads evidence, only the agent writes it.
 
-    systemd áp lại quyền thư mục mỗi lần service khởi động, nên để mặc định
-    0755 là UI mất khả năng đọc database ngay khi agent tắt — kể cả chỉ SELECT.
-    Agent tự chmod lại sau khi chạy không cứu được, vì quyền mất theo lúc tắt.
+    This replaces `StateDirectoryMode=0770`, which existed because the UI was
+    believed to need write access for a WAL read. It does not: see
+    test_a12_authority.py::test_a_read_only_store_reads_live_data_and_cannot_write.
     """
     for name in ("shield-agent.service", "shield-guardian.service"):
         unit = (ROOT / "systemd" / name).read_text(encoding="utf-8")
-        if "StateDirectory=" not in unit:
-            continue
-        assert "StateDirectoryMode=0770" in unit, f"{name} thiếu StateDirectoryMode=0770"
+        assert "StateDirectoryMode=0750" in unit and "StateDirectoryMode=0770" not in unit, name

@@ -59,7 +59,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shield.agent.store import Store
+from shield.agent.store import DatabaseUnavailableError, Store
 from shield.assessment.exporters import coverage as assessment_coverage
 from shield.security.investigations import build_process_graph
 from shield.security.diagnostics import export_diagnostic_bundle
@@ -6251,14 +6251,15 @@ def _open_store_for_ui(attempts: int = 5, delay_s: float = 1.0) -> Store:
     last: Exception | None = None
     for attempt in range(attempts):
         try:
-            return Store(allow_migration=False)
-        except sqlite3.OperationalError as exc:
+            return Store(allow_migration=False, read_only=True)
+        except (sqlite3.OperationalError, DatabaseUnavailableError) as exc:
             last = exc
             if attempt < attempts - 1:
                 time.sleep(delay_s)
     raise SystemExit(
         f"Không mở được database Shield: {last}\n"
-        "Agent có thể đang nâng cấp database. Đợi một phút rồi mở lại."
+        "Agent có thể đang khởi động, đang nâng cấp database, hoặc đã dừng. "
+        "Đợi một phút rồi mở lại; nếu vẫn lỗi: systemctl status shield-agent."
     )
 
 

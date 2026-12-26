@@ -1,6 +1,6 @@
 # Zuken Shield — Hướng dẫn sử dụng và vận hành
 
-**Created by Zuken** · Phiên bản `3.0.0a11` · [English version](USER_GUIDE.md)
+**Created by Zuken** · Phiên bản `3.0.0a12` · [English version](USER_GUIDE.md)
 
 Đây là tài liệu đầy đủ: Shield làm gì, cài và chạy ra sao, xử lý một cảnh báo thế
 nào, vận hành production ra sao, và kiểm thử gì trước khi phát hành. Nếu chỉ muốn
@@ -72,7 +72,7 @@ Muốn có ngăn chặn tự động phải đủ **cả ba**: quản trị viê
 
 ```bash
 cd ~/Desktop/"zuken shield"
-sudo apt install ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install ./dist/shield-monitor_3.0.0a12_amd64.deb
 ```
 
 APT có thể cần Internet để lấy dependency hệ thống còn thiếu. Riêng mã Python của
@@ -82,13 +82,13 @@ Shield được cài offline vào `/opt/shield/.venv`, không đụng PyPI.
 
 ```bash
 ./packaging/build-deb.sh
-sudo apt install ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install ./dist/shield-monitor_3.0.0a12_amd64.deb
 ```
 
 Build lại mà không đổi version thì phải thêm `--reinstall`:
 
 ```bash
-sudo apt install --reinstall ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install --reinstall ./dist/shield-monitor_3.0.0a12_amd64.deb
 ```
 
 ### Kiểm tra sau khi cài
@@ -99,7 +99,7 @@ systemctl status shield-agent shield-privileged --no-pager
 journalctl -u shield-agent -n 50 --no-pager
 ```
 
-Kết quả đúng là `install ok installed 3.0.0a11`, cả 2 service `active`, và log
+Kết quả đúng là `install ok installed 3.0.0a12`, cả 2 service `active`, và log
 khởi động liệt kê collector, đường dẫn DB và socket IPC. Bản thân trình cài cũng
 tự chạy health check và thoát với mã lỗi kèm log nếu service không lên.
 
@@ -375,14 +375,16 @@ bạn đặt `SHIELD_TARPIT_BIND` về đúng IP LAN để giới hạn lại.
 
 ### Ranh giới tin cậy: group `shield`
 
-Bất cứ thứ gì nối được tới socket agent (`/run/shield/shield.sock`, quyền `0660`
-`root:shield`) đều gửi được **mọi** lệnh trong allowlist, gồm cả `response_execute`
-— tức chặn IP và dừng tiến trình **bằng quyền root** thông qua helper. Trên socket
-đó **không có** kiểm tra vai trò theo từng lệnh.
+Thành viên group `shield` nối được socket agent (`/run/shield/shield.sock`, quyền
+`0660` `root:shield`) và **đọc** được mọi thứ Shield ghi lại. Họ cũng dùng được các
+lệnh không làm thay đổi mức bảo vệ, như quét mạng hay ghi chú vụ việc.
 
-**Thêm một user vào group `shield` là cấp cho họ quyền phản ứng tương đương root.**
-Trình cài tự thêm user đang cài vào group; trên máy nhiều người dùng, hãy rà lại
-danh sách thành viên.
+Lệnh chặn, dừng hoặc cách ly, tạm dừng hay tắt tiếng Shield, đổi danh sách tin cậy,
+hoặc xem mật khẩu Wi-Fi đã lưu đều cần **xác thực quản trị viên** qua polkit. Màn
+hình sẽ hỏi mật khẩu và nhớ trong khoảng năm phút. Không có polkit thì lệnh bị từ
+chối. Nhật ký ghi đúng tiến trình đã yêu cầu, theo thông tin từ kernel.
+
+Group này không ghi được database. Giao diện mở database ở chế độ chỉ đọc.
 
 Muốn siết thêm, đặt `SHIELD_IPC_ALLOWED_UIDS` thành danh sách UID ngăn cách bằng
 dấu phẩy trong `shield-agent.service`. Khi đó peer ngoài danh sách bị từ chối ngay
@@ -948,14 +950,14 @@ Nếu phiên hiện tại chưa có group `shield`, đăng xuất rồi đăng n
 **Báo `No module named shield`** — virtualenv riêng cài chưa xong:
 
 ```bash
-sudo apt install --reinstall ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install --reinstall ./dist/shield-monitor_3.0.0a12_amd64.deb
 /opt/shield/.venv/bin/python -c 'import shield; print(shield.__version__)'
 ```
 
 **Cài dở dang hoặc thiếu dependency**
 
 ```bash
-sudo apt install ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install ./dist/shield-monitor_3.0.0a12_amd64.deb
 sudo dpkg --configure -a
 ```
 

@@ -19,6 +19,7 @@ location. Qt is used only for signals and the selection debounce timer.
 
 from __future__ import annotations
 
+import ipaddress
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -618,8 +619,23 @@ NAV_DESTINATIONS = {
     "Reports": "reports_tab",
     "Settings": "settings_tab",
     "About": "help_tab",
+    "Alerts": "alerts_tab",          # top-bar bell (no rail entry)
 }
 CONNECT_WAIT_MS = 5000
+# Every filter box of the evidence search; those not searched for are cleared.
+SEARCH_FIELDS = ("kind", "source", "origin", "pid", "ip", "port", "incident_id", "alert_id", "event_id")
+
+
+def search_field(text: str) -> tuple[str, str]:
+    """(evidence filter, value) for the top-bar search text."""
+    text = text.strip()
+    name, separator, rest = text.partition(":")
+    if separator and name.strip().lower() in SEARCH_FIELDS and rest.strip():
+        return name.strip().lower(), rest.strip()
+    try:
+        return "ip", str(ipaddress.ip_address(text))
+    except ValueError:
+        return "kind", text
 
 
 def _default_main_window_factory():
@@ -874,6 +890,27 @@ class ShieldNavigator(QObject):
             return False
         self._when_connected(window, lambda: window.evidence_tab.open_event(event_id))
         return True
+
+    def open_search(self, text: str) -> bool:
+        """Top-bar search: the EXISTING evidence search, on what the text is.
+
+        An IP address filters by address, `kind:x` / `source:x` / `pid:n` /
+        `port:n` by that field, anything else by event kind. The evidence
+        search has no free-text mode, and this does not pretend otherwise."""
+        field, value = search_field(text)
+        window = self._main() if value else None
+        if window is None or not self._show_page(window, "evidence_tab"):
+            return False
+        self._when_connected(window, lambda: self._run_search(window, field, value))
+        return True
+
+    def _run_search(self, window, field: str, value: str) -> None:
+        tab = window.evidence_tab
+        for name in SEARCH_FIELDS:
+            getattr(tab, f"_f_{name}").setText(value if name == field else "")
+        tab.window_combo.setCurrentIndex(max(0, tab.window_combo.findData(86400)))
+        tab.search()
+        self.message.emit(t("ref.search.ran").format(field=field, value=display_value(value)))
 
     def open_incident(self, incident_id: str, event_id: str = "") -> bool:
         """Existing investigation path: incident timeline in Expert Evidence.

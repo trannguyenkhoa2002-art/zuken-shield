@@ -11,5 +11,6 @@ Icon=shield-monitor
 Terminal=false
 Categories=Network;Security;System;
 StartupNotify=true
+StartupWMClass=shield
 Keywords=security;network;monitor;firewall;arp;mitm;
 Keywords[vi]=bảo mật;mạng;giám sát;tường lửa;

@@ -8,6 +8,10 @@ set -e
 SHIELD_HOME=/opt/shield
 VENV="$SHIELD_HOME/.venv"
 
+# pip builds inside $SHIELD_HOME and leaves build/ behind. setuptools would copy
+# modules of the PREVIOUS release from there into the new wheel.
+rm -rf "$SHIELD_HOME/build" "$SHIELD_HOME/shield.egg-info"
+
 echo "==> [shield-monitor] Tạo virtualenv dùng Python packages do Ubuntu quản lý"
 python3 -m venv --system-site-packages --clear "$VENV"
 if "$VENV/bin/pip" install --no-index --no-deps --no-build-isolation "$SHIELD_HOME" --quiet; then
@@ -66,6 +70,11 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
         fi
         sleep 1
     done
+    # Open sessions: the notifier must not keep running the previous release's code.
+    if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+        systemctl --machine="$TARGET_USER@.host" --user daemon-reload >/dev/null 2>&1 || true
+        systemctl --machine="$TARGET_USER@.host" --user try-restart shield-notify.service >/dev/null 2>&1 || true
+    fi
     if [ "$healthy" -ne 1 ]; then
         echo "!!  Health check sau cài đặt thất bại; xem log bên dưới." >&2
         systemctl --no-pager --full status shield-privileged.service shield-agent.service || true

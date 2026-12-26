@@ -28,7 +28,9 @@ fi
 if [ "${SHIELD_GROUP_REEXEC:-0}" != "1" ] && \
    ! id -nG | tr ' ' '\n' | grep -qx shield && \
    getent group shield | awk -F: -v user="$(id -un)" '$4 ~ "(^|,)" user "(,|$)" { found=1 } END { exit !found }'; then
-    exec sg shield -c 'SHIELD_GROUP_REEXEC=1 SHIELD_DB=/var/lib/shield/shield.db SHIELD_SOCK=/run/shield/shield.sock exec /opt/shield/.venv/bin/python3 -m shield.ui'
+    exec sg shield -c "SHIELD_GROUP_REEXEC=1 exec $(printf '%q ' /usr/bin/shield "$@")"
 fi
 
-exec /opt/shield/.venv/bin/python3 -m shield.ui "$@"
+# The approved Command Center on live agent data. `shield --classic` opens the full window.
+# -P: never import modules from the directory the command was started in.
+exec /opt/shield/.venv/bin/python3 -P -m shield.ui.command_center "$@"

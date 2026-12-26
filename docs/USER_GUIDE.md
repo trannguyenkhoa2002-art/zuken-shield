@@ -1,6 +1,6 @@
 # Zuken Shield — User and Operations Guide
 
-**Created by Zuken** · Version `3.0.0a11` · [Bản tiếng Việt](HUONG_DAN_SU_DUNG.md)
+**Created by Zuken** · Version `3.0.0a12` · [Bản tiếng Việt](HUONG_DAN_SU_DUNG.md)
 
 This is the complete guide: what Shield does, how to install and run it, how to
 work an alert, how to operate it in production, and how to test it before a
@@ -72,7 +72,7 @@ audit-only, a score at or above the threshold, and the exact rule in an allowlis
 
 ```bash
 cd ~/Desktop/"zuken shield"
-sudo apt install ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install ./dist/shield-monitor_3.0.0a12_amd64.deb
 ```
 
 APT may need Internet access for missing system dependencies. Shield's own Python
@@ -82,13 +82,13 @@ code installs offline into `/opt/shield/.venv` and never touches PyPI.
 
 ```bash
 ./packaging/build-deb.sh
-sudo apt install ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install ./dist/shield-monitor_3.0.0a12_amd64.deb
 ```
 
 Rebuilding without a version bump needs `--reinstall`:
 
 ```bash
-sudo apt install --reinstall ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install --reinstall ./dist/shield-monitor_3.0.0a12_amd64.deb
 ```
 
 ### Verify
@@ -99,7 +99,7 @@ systemctl status shield-agent shield-privileged --no-pager
 journalctl -u shield-agent -n 50 --no-pager
 ```
 
-Expect `install ok installed 3.0.0a11`, both services `active`, and startup lines
+Expect `install ok installed 3.0.0a12`, both services `active`, and startup lines
 naming the collectors, database path and IPC socket. The installer runs its own
 health check and exits non-zero with logs if the services do not come up.
 
@@ -376,14 +376,18 @@ interface; on a machine with a public address the agent warns, and you can set
 
 ### Trust boundary: the `shield` group
 
-Anything that can connect to the agent socket (`/run/shield/shield.sock`, mode
-`0660` `root:shield`) can send **every** allowlisted command, including
-`response_execute` — which blocks IPs and terminates processes as root through the
-privileged helper. There is no per-command role check on that socket.
+Members of the `shield` group can connect to the agent socket
+(`/run/shield/shield.sock`, mode `0660` `root:shield`) and **read** everything
+Shield records. They can also use commands that change no protection, such as a
+scan or a case note.
 
-**Adding a user to the `shield` group grants root-equivalent response capability.**
-The installer adds the installing user automatically; on a multi-user machine,
-review that membership.
+Commands that block, stop or isolate something, pause or silence Shield, change
+what it trusts, or reveal saved Wi-Fi passwords need **administrator
+authentication** through polkit. Your desktop asks for your password and remembers
+it for about five minutes. Without polkit the command is refused. The audit log
+records the process that asked, as reported by the kernel.
+
+The group cannot write the database. The interface opens it read-only.
 
 To restrict further, set `SHIELD_IPC_ALLOWED_UIDS` to a comma-separated UID list in
 `shield-agent.service`. Peers outside the list are then rejected at connect time
@@ -957,14 +961,14 @@ If `shield` is missing from your session's groups, log out and back in.
 **`No module named shield`** — the private virtualenv did not finish installing:
 
 ```bash
-sudo apt install --reinstall ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install --reinstall ./dist/shield-monitor_3.0.0a12_amd64.deb
 /opt/shield/.venv/bin/python -c 'import shield; print(shield.__version__)'
 ```
 
 **Installation incomplete or dependencies failed**
 
 ```bash
-sudo apt install ./dist/shield-monitor_3.0.0a11_amd64.deb
+sudo apt install ./dist/shield-monitor_3.0.0a12_amd64.deb
 sudo dpkg --configure -a
 ```
 

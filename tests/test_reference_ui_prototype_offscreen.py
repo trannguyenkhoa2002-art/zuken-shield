@@ -64,7 +64,8 @@ def test_prototype_imports_nothing_from_the_backend():
 
 def test_existing_ui_does_not_import_the_prototype():
     for path in (ROOT / "shield").rglob("*.py"):
-        if PKG in path.parents:
+        # 3.0.0a12: the production entry point is the ONE importer, live mode only.
+        if PKG in path.parents or path.name == "command_center.py":
             continue
         assert "shield.ui.reference" not in path.read_text(encoding="utf-8"), path
 

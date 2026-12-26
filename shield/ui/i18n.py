@@ -2981,6 +2981,20 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Chỉ số này chưa được nối với dữ liệu agent trong phiên bản này. Không hiện số mẫu.",
         "This metric is not connected to agent data in this version. No sample numbers are shown.",
     ),
+    "ref.metric.today": ("hôm nay", "today"),
+    "ref.metric.open": ("{count} đang mở", "{count} open"),
+    "ref.metric.events_tip": ("Số event agent ghi từ 0 giờ hôm nay (còn lưu).",
+                              "Events recorded by the agent since midnight (still stored)."),
+    "ref.metric.alerts_tip": ("Số cảnh báo từ 0 giờ hôm nay.", "Alerts since midnight."),
+    "ref.metric.incidents_total_tip": ("Tổng số sự cố đang lưu, và số còn mở.",
+                                       "All stored incidents, and how many are open."),
+    "ref.health.database.healthy": (
+        "Database: một bản sao đã qua kiểm tra toàn vẹn trong 48 giờ qua",
+        "Database: a copy passed its integrity check in the last 48 hours"),
+    "ref.health.database.failed": ("Database: lần kiểm tra gần nhất có lỗi", "Database: the last check failed"),
+    "ref.health.database.unknown": (
+        "Database: chưa có bản sao nào được kiểm tra trong 48 giờ qua",
+        "Database: no verified copy in the last 48 hours"),
     "ref.health.unmeasured": (
         "Điểm sức khoẻ hệ thống chưa được đo trong phiên bản này.",
         "A system health score is not measured in this version.",
@@ -3116,11 +3130,17 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Shield has no type-count query; the Recent Events list is a bounded sample and is not counted."
         " Select an event to open its type in the existing Event Catalog.",
     ),
-    "ref.search.unavailable": (
-        "Tìm kiếm ở thanh trên chưa được nối trong phiên bản này.",
-        "The header search is not connected in this version.",
+    "ref.search.tip": (
+        "Tìm bằng chứng trong 24 giờ qua. Gõ loại event hoặc địa chỉ IP, hoặc dùng pid: port: source: "
+        "origin:. Enter mở kết quả trong Explorer.",
+        "Search evidence from the last 24 hours. Type an event kind or an IP address, or use pid: port: "
+        "source: origin:. Enter opens the result in the Explorer.",
     ),
-    "ref.notifications.unavailable": ("Thông báo", "Notifications"),
+    "ref.search.placeholder": (
+        "Loại event hoặc IP · pid: port: source:", "Event kind or IP · pid: port: source:",
+    ),
+    "ref.search.accessible": ("Tìm bằng chứng", "Search evidence"),
+    "ref.search.ran": ("Đang tìm {field} = {value} trong 24 giờ qua", "Searching {field} = {value}, last 24 hours"),
     "ref.globe.decorative": (
         "Hình minh hoạ — KHÔNG phải vị trí địa lý hay đường đi của sự kiện.",
         "Decorative illustration — NOT the geographic location or route of any event.",

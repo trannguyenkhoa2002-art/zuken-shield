@@ -219,43 +219,30 @@ def test_a_second_start_neither_migrates_nor_backs_up_again(tmp_path):
 # --- mô hình nhóm được áp cho cả thư mục sao lưu ---
 
 
-def test_the_backup_directory_inherits_the_group_permissions(tmp_path):
-    """Đây là lỗi gốc. `_fix_group_permissions` áp mô hình nhóm cho thư mục
-    database và các file phụ, nhưng bỏ sót `backups/`."""
+def test_the_backup_directory_is_private_to_the_agent(tmp_path):
+    """S-19 (3.0.0a12): a desktop process must not plant, replace or remove the
+    copies that recovery trusts. Only the agent (root) migrates and backs up."""
     path = tmp_path / "shield.db"
     _make_v9(path)
     backups = tmp_path / "backups"
     backups.mkdir()
-    os.chmod(backups, 0o700)
+    os.chmod(backups, 0o1770)               # what 3.0.0a11 left behind
 
     Store(path, allow_migration=True).close()
-    mode = stat.S_IMODE(backups.stat().st_mode)
-    assert mode & stat.S_IWGRP, f"backups/ vẫn không cho nhóm ghi: {oct(mode)}"
+    assert stat.S_IMODE(backups.stat().st_mode) == 0o700
     assert backups.stat().st_gid == tmp_path.stat().st_gid
 
-
 def test_the_package_and_the_agent_agree_on_the_backup_directory_mode():
-    """Hai nơi cùng tạo `backups/`: `preinst` lúc nâng cấp gói, và `Store` lúc
-    agent khởi động. Nếu chúng đặt mode khác nhau thì mỗi lần cài rồi mỗi lần
-    khởi động sẽ đè lẫn nhau, và quyền của thư mục phụ thuộc vào cái nào chạy
-    sau cùng."""
     from pathlib import Path as _Path
 
+    from shield.agent.store import BACKUP_DIRECTORY_MODE
+
     root = _Path(__file__).resolve().parent.parent
-    preinst = (root / "packaging" / "debian" / "preinst").read_text(encoding="utf-8")
-    store_source = (root / "shield" / "agent" / "store.py").read_text(encoding="utf-8")
-    assert 'install -d -m 1770 "$BACKUP_DIR"' in preinst
-    assert "os.chmod(directory, 0o1770)" in store_source
-    assert 'install -d -m 700' not in preinst, \
-        "preinst lại đặt 700 — mỗi lần nâng cấp sẽ tái tạo lỗi quyền"
+    tool = (root / "packaging" / "upgrade" / "shield_upgrade.py").read_text(encoding="utf-8")
+    assert BACKUP_DIRECTORY_MODE == 0o700 and "backups.mkdir(mode=0o700" in tool
 
-
-def test_the_backup_directory_keeps_the_sticky_bit(tmp_path):
-    """Mở quyền ghi cho nhóm mà không có sticky nghĩa là một thành viên nhóm
-    xoá được bản sao lưu của người khác."""
+def test_a_new_backup_directory_is_private_too(tmp_path):
     path = tmp_path / "shield.db"
     _make_v9(path)
     Store(path, allow_migration=True).close()
-    mode = stat.S_IMODE((tmp_path / "backups").stat().st_mode)
-    assert mode & stat.S_ISVTX, f"thiếu sticky bit: {oct(mode)}"
-    assert mode & stat.S_IWGRP
+    assert stat.S_IMODE((tmp_path / "backups").stat().st_mode) == 0o700

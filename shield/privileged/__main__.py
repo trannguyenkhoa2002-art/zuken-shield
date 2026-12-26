@@ -12,6 +12,7 @@ from pathlib import Path
 
 from shield.agent import actions
 from shield.security.response import stop_process
+from shield.privileged.guards import refuse_network_target, refuse_process_target
 from shield.privileged.protocol import PrivilegedRequest
 
 logger = logging.getLogger("shield.privileged")
@@ -22,6 +23,12 @@ async def dispatch(request: PrivilegedRequest) -> dict:
     action, params = request.action, request.params
     if action == "health":
         return {"request_id": request.request_id, "ok": True, "action": action, "message": "helper healthy"}
+    refusal = (await asyncio.to_thread(refuse_process_target, params["pid"]) if action == "stop_process"
+               else await refuse_network_target(action, params))
+    if refusal is not None:
+        logger.warning("Từ chối %s: %s", action, refusal)
+        return {"request_id": request.request_id, "ok": False, "action": action,
+                "message": f"refused: {refusal}"}
     if action == "block_ip": result = await actions.block_ip(params["ip"])
     elif action == "unblock_ip": result = await actions.unblock_ip(params["ip"])
     elif action == "block_mac": result = await actions.block_mac(params["mac"])
