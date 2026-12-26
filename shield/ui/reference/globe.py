@@ -310,6 +310,13 @@ class GlobeView(QWidget):
         self._sync_timer()
 
     def _tick(self) -> None:
+        # Repainting costs about a third of a CPU core (raster painting). While the
+        # user works in another window the globe holds still and only looks twice a
+        # second whether this one is active again.
+        active = self.window().isActiveWindow()
+        self._timer.setInterval(int(1000 / self.FPS) if active else 500)
+        if not active:
+            return
         self._t += 1.0 / self.FPS
         self.update()
 

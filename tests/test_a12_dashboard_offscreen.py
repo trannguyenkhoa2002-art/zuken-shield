@@ -176,3 +176,14 @@ def test_a_long_number_is_never_cut_off(live):
     window.summary.request()
     client.reply(**{**COUNTS, "events": 12})
     assert card._value_size() == 28
+
+
+def test_the_globe_only_animates_in_the_window_in_use(live, monkeypatch):
+    globe = live[0].globe
+    before = globe._t
+    monkeypatch.setattr(ReferenceWindow, "isActiveWindow", lambda _self: False)
+    globe._tick()
+    assert globe._t == before and globe._timer.interval() == 500
+    monkeypatch.setattr(ReferenceWindow, "isActiveWindow", lambda _self: True)
+    globe._tick()
+    assert globe._t > before and globe._timer.interval() == 33
