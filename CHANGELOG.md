@@ -26,6 +26,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed in 3.0.0a12
 
+- The write-ahead log no longer grows without limit. In 3.0.0a11 the guardian scanned
+  the whole database every minute; once a scan reached its 90 s limit, scans followed
+  each other without a gap and the WAL grew by about 1.5 GB a minute. The guardian now
+  makes only short reads, the WAL file is cut back to 64 MiB after a long reader ends,
+  and the upgrade empties the WAL before the new agent starts.
 - The size cap no longer counts the write-ahead log. In 3.0.0a11 a large WAL made
   the agent delete 50,000 old events a minute without freeing space (Task 081).
 - Storing an event no longer creates a temporary SQLite file. The kernel telemetry

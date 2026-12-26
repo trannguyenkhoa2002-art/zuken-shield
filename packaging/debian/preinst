@@ -29,7 +29,8 @@ trap 'restart_services' ERR
 trap 'restart_services; exit 1' INT TERM HUP
 
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
-    systemctl stop shield-guardian.timer shield-agent.service shield-privileged.service || true
+    # shield-guardian.service too: one run of 3.0.0a11 reads the database for up to 90 s.
+    systemctl stop shield-guardian.timer shield-guardian.service shield-agent.service shield-privileged.service || true
     if systemctl is-active --quiet shield-agent.service; then
         echo "!!  [shield-monitor] shield-agent không dừng được; không sao lưu, không nâng cấp." >&2
         restart_services

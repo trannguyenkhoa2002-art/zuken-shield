@@ -113,6 +113,13 @@ STARTUP_BUSY_RETRIES = 4
 CORRUPTION_MARKER_SUFFIX = ".corruption-suspected"
 # Dedicated checkpoint connection (Task 081, U6): never waits under the shared lock.
 CHECKPOINT_BUSY_TIMEOUT_MS = 250
+# After a completed checkpoint SQLite reuses the WAL from its start but keeps the file at
+# its largest size ever. One long reader therefore left a WAL above the P-09 warning level
+# for good: maintenance only runs PASSIVE checkpoints, and reclamation (the TRUNCATE) and
+# the daily backup are both postponed at that level. With this limit the first commit
+# after the WAL restarts cuts the file back. A normal WAL (auto-checkpoint every 1,000
+# pages) stays far below it.
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 # Bounded incremental vacuum: at most this many free pages returned per call.
 INCREMENTAL_VACUUM_PAGES = 2048
 # Task 082-B physical reclamation (Reclamation Plan §2-3).
@@ -1154,6 +1161,7 @@ class Store:
             self.conn.execute("PRAGMA busy_timeout=5000;")
             if not read_only:
                 self.conn.execute("PRAGMA journal_mode=WAL;")
+                self.conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES};")
             # NORMAL, không FULL: với WAL, database vẫn luôn nhất quán; thứ đổi là
             # mất điện có thể làm mất vài giao dịch CUỐI. Đo trên máy thật
             # (30/09/2026): FULL fsync ở mọi commit, 3,7 ms/commit, ~2,4 commit
@@ -1332,6 +1340,7 @@ class Store:
             self.conn.execute(f"PRAGMA page_size={NEW_DATABASE_PAGE_SIZE};")
             self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES};")
             self.conn.execute("PRAGMA foreign_keys=ON;")
             self.conn.execute("PRAGMA busy_timeout=5000;")
             self.conn.execute("PRAGMA synchronous=NORMAL;")    # see the existing-file branch

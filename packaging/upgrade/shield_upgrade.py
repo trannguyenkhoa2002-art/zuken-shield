@@ -234,11 +234,20 @@ def backup(db: Path) -> Path:
     final = f"shield-pre-upgrade-{int(time.time())}.db"
     partial = backups / f"{final}.{secrets.token_hex(8)}.partial"
     try:
-        source = sqlite3.connect(db, timeout=30)
+        # Another process (the UI) may be replaying a huge WAL left by a killed agent: about
+        # 1 s per GiB, exclusively locked. Giving up would restart the OLD agent, and
+        # 3.0.0a11 treats that same lock as corruption and replaces the database.
+        source = sqlite3.connect(db, timeout=900)
         try:
             os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
             source.execute("VACUUM INTO ?", (str(partial),))
             expected = table_counts(source)
+            # Closing does this only for the LAST connection. A WAL left behind (the UI is
+            # open, or 3.0.0a11 let it grow to >100 GB) would have to be read in full by
+            # the new agent, inside its start timeout.
+            # A reader that stays longer than 30 s is not waited for; that is no error.
+            source.execute("PRAGMA busy_timeout=30000")
+            source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         finally:
             source.close()
         copy = sqlite3.connect(f"{partial.as_uri()}?mode=ro&immutable=1", uri=True)
