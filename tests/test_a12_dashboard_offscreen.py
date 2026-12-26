@@ -156,4 +156,6 @@ def test_header_and_filter_controls_do_not_overlap(live, width):
     bar, events = window.topbar, window.recent
     assert bar.search.geometry().right() < bar.agent_dot.geometry().left()
     assert events.tabs.geometry().right() < events.live_label.geometry().left()
-    assert events.title.geometry().left() + 135 < events.tabs.geometry().left()
+    assert events.status_label.geometry().right() < events.tabs.geometry().left()
+    assert events.title.isHidden() or events.title.geometry().left() + 135 < events.status_label.geometry().left()
+    assert events.title.isHidden() == (width == 1280)

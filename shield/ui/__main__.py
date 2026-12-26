@@ -6829,6 +6829,9 @@ class MainWindow(QMainWindow):
             if (msg.get("data") or {}).get("paused"):
                 self.status.showMessage(t("switch.status_capture_paused"))
 
+        elif msg_type == "dashboard_summary":
+            pass    # Command Center cards only: shield/ui/reference/summary.py
+
         elif msg_type == "command_error":
             data = msg.get("data", {}) or {}
             if self.evidence_tab.owns_error(data):

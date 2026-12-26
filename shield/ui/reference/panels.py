@@ -893,6 +893,7 @@ class RecentEventsPanel(Panel):
             "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }")
         self.view.selectRow(0)
         # Stage B1 truthful-state widgets; hidden (and unused) in synthetic mode.
+        self._status_text = ""
         self.status_label = label("", 12, tk.TEXT_DIM, 500, 0, self)
         self.status_label.hide()
         self.empty_label = label("", 13, tk.TEXT_DIM, 400, 0, self.view.viewport())
@@ -949,12 +950,16 @@ class RecentEventsPanel(Panel):
             selection.blockSignals(False)
         self._place_empty()
 
+    def _elide_status(self) -> None:
+        metrics = QFontMetrics(self.status_label.font())
+        self.status_label.setText(metrics.elidedText(self._status_text, Qt.TextElideMode.ElideRight,
+                                                     max(40, self.status_label.width())))
+
     def set_status(self, text: str, tone: str, empty: str) -> None:
         colour = TONE_COLOR.get(tone, tk.TEXT_DIM)
         self.status_label.setStyleSheet(f"color: {colour}; background: transparent;")
-        metrics = QFontMetrics(self.status_label.font())
-        self.status_label.setText(metrics.elidedText(text, Qt.TextElideMode.ElideRight,
-                                                     max(40, self.status_label.width())))
+        self._status_text = text
+        self._elide_status()
         self.status_label.setToolTip(plain_tip(text))
         self.status_label.setAccessibleName(text)
         self.empty_label.setText(empty)
@@ -991,7 +996,13 @@ class RecentEventsPanel(Panel):
         self.toggle.setGeometry(w - 100, 12, 38, 22)
         self.pause_btn.setGeometry(w - 46, 12, 22, 22)
         self.view.setGeometry(12, 49, w - 23, self.height() - 55)
-        self.status_label.setGeometry(165, 12, max(60, tabs_x - 175), 22)
+        # No room beside the title: the state of the rows matters more than the title.
+        narrow = tabs_x - 175 < 60 and not self.status_label.isHidden()
+        self.title.setVisible(not narrow)
+        left = 23 if narrow else 165
+        self.status_label.setGeometry(left, 12, max(60, tabs_x - 10 - left), 22)
+        if self._status_text:
+            self._elide_status()
         self._place_empty()
 
     def paint_content(self, p: QPainter) -> None:
