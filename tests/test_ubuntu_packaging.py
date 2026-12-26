@@ -182,3 +182,9 @@ def test_state_directory_is_group_readable_but_not_writable():
     for name in ("shield-agent.service", "shield-guardian.service"):
         unit = (ROOT / "systemd" / name).read_text(encoding="utf-8")
         assert "StateDirectoryMode=0750" in unit and "StateDirectoryMode=0770" not in unit, name
+
+
+def test_postinst_leaves_no_build_tree_for_the_next_package() -> None:
+    """3.0.0a11 does not clean it: a rollback then kept running 31 newer modules."""
+    text = (ROOT / "packaging/debian/postinst").read_text(encoding="utf-8")
+    assert text.rindex('rm -rf "$SHIELD_HOME/build"') > text.index("install --no-index")

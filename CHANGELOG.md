@@ -44,6 +44,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A failed package configuration no longer leaves the guardian stopped.
 - `shield-admin` no longer works on an empty private database without saying so.
 - An IPv6 default gateway cannot be blocked either.
+- A rollback to an earlier package runs the earlier code. Files left in
+  `/opt/shield/build` made it keep most modules of the newer release.
+- Desktop notifications raised before `shield-notify` connects are delivered late
+  instead of being lost.
+- Log export: a user process can no longer redirect the agent's writes and
+  deletions by swapping the folder for a symlink (S-09).
+- A pause without an end time raises a reminder every 8 hours, which cannot be
+  suppressed. The audit log records what a suppression silences (S-07, partly).
 
 ### Added
 

@@ -22,6 +22,9 @@ echo "==> [shield-monitor] Tạo virtualenv dùng Python packages do Ubuntu qu�
 python3 -m venv --system-site-packages --clear "$VENV"
 if "$VENV/bin/pip" install --no-index --no-deps --no-build-isolation "$SHIELD_HOME" --quiet; then
     echo "    Cài mã Shield xong (không truy cập PyPI)."
+    # Leave nothing behind for the NEXT package either: the postinst of 3.0.0a11 does
+    # not clean up, so a rollback would keep running the modules of this release.
+    rm -rf "$SHIELD_HOME/build" "$SHIELD_HOME/shield.egg-info"
 else
     echo "!!  Cài mã Shield vào virtualenv thất bại." >&2
     echo "!!  Chạy lại: sudo $VENV/bin/pip install --no-index --no-deps --no-build-isolation $SHIELD_HOME" >&2
