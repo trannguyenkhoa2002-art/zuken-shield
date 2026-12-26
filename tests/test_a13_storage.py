@@ -1,5 +1,8 @@
 """3.0.0a13: findings of the operations review of 27/12/2026 (disk writes, pruning, daily backup)."""
 import asyncio
+import concurrent.futures
+import sqlite3
+import threading
 import time
 
 import pytest
@@ -120,6 +123,52 @@ def test_events_taken_from_the_queue_are_stored_when_the_agent_stops(store):
     assert count(store, "events") == 5
 
 
+def test_a_batch_still_queued_for_a_thread_is_stored_at_stop(store):
+    async def go():
+        loop = asyncio.get_running_loop()
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+        loop.set_default_executor(pool)
+        release = threading.Event()
+        pool.submit(release.wait, 10)
+        bus = Bus()
+        task = asyncio.create_task(agent.run_event_consumer(bus, Bus(), store, [], Ipc()))
+        await asyncio.sleep(0)
+        for ev in execs(50):
+            await bus.publish(ev)
+        await asyncio.sleep(0.3)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        release.set()
+    asyncio.run(go())
+    assert count(store, "events") == 50
+    assert {r[0] for r in store.conn.execute("SELECT observation_count FROM graph_edges")} == {1}
+
+
+def test_stopping_during_the_one_by_one_writes_loses_nothing(store, monkeypatch):
+    def refuse(_evs):
+        raise ValueError("graph refused")
+    single = store.ingest_event
+
+    def slow(ev):
+        time.sleep(0.02)
+        single(ev)
+        if ev.data["pid"] % 5 == 0:
+            raise store_module.GraphIngestError("refused")
+    monkeypatch.setattr(store, "ingest_events", refuse)
+    monkeypatch.setattr(store, "ingest_event", slow)
+    done = consume(store, execs(50), seconds=0.2)
+    assert len(done) < 50 and count(store, "events") == 50
+    assert {r[0] for r in store.conn.execute("SELECT observation_count FROM graph_edges")} == {1}
+
+
+def test_a_failed_health_note_does_not_repeat_the_batch(store, monkeypatch):
+    def full(*_a):
+        raise sqlite3.OperationalError("database or disk is full")
+    monkeypatch.setattr(store, "touch_collector_event", full)
+    store.ingest_events(execs(5))
+    assert count(store, "events") == 5
+
+
 def test_a_paused_class_is_counted_once_per_event(store):
     governor = agent.PersistenceGovernor(low_value=frozenset({("kernel", "*")}))
     governor.paused, governor.pause_reason, governor.paused_since = True, "test", time.time()
@@ -178,7 +227,21 @@ def test_a_cursor_of_an_older_release_starts_again(store):
         assert store._prune_graph_slice()["edges_scanned"] == count(store, "graph_edges")
 
 
-def test_events_are_not_trimmed_while_a_quarter_of_the_nodes_is_garbage(store):
+def test_garbage_that_comes_back_does_not_stop_the_size_cap(store, monkeypatch):
+    """Review finding: every pass saw 25 % garbage nodes and no event was ever trimmed."""
+    for minimum in (store_module.GRAPH_FIRST_MIN_NODES, 1):      # small sample; then the other guard
+        monkeypatch.setattr(store_module, "GRAPH_FIRST_MIN_NODES", minimum)
+        trimmed = 0
+        for turn in range(6):
+            for ev in execs(300, start=300 * turn):
+                ev.data.pop("start_ticks")                      # nodes without an edge
+                store.ingest_event(ev)
+            trimmed += store._enforce_size_cap(1, batch=100)
+        assert trimmed >= 200, minimum
+
+
+def test_events_are_not_trimmed_while_a_quarter_of_the_nodes_is_garbage(store, monkeypatch):
+    monkeypatch.setattr(store_module, "GRAPH_FIRST_MIN_NODES", 10)
     store.ingest_events(execs(100))
     nodes = count(store, "graph_entities")
     store.conn.executemany(
@@ -238,4 +301,17 @@ def test_the_loop_makes_the_overdue_backup_on_a_busy_machine(store, monkeypatch)
     assert made == []
     store.set_baseline(agent.BACKUP_WAITING_KEY, str(time.time() - agent.BACKUP_IDLE_PATIENCE_S - 1))
     one_pass()
-    assert made == ["daily"] and store.get_baseline(agent.BACKUP_WAITING_KEY) == ""
+    assert made == []                                    # just started: a busy moment
+    monkeypatch.setattr(agent, "BACKUP_START_GRACE_S", 0)
+    monkeypatch.setattr(agent, "backup_idle_state", lambda *_a: (None, "unknown"))
+    one_pass()
+    assert made == []
+    monkeypatch.setattr(agent, "backup_idle_state", lambda *_a: (False, "active ingestion"))
+    one_pass()
+    assert made == ["daily"]
+    store.set_baseline("database_last_backup_attempt", "0")
+    one_pass()
+    assert made == ["daily", "daily"]                    # it failed: no second six-hour wait
+    store.set_baseline("database_last_backup", str(time.time()))
+    one_pass()
+    assert store.get_baseline(agent.BACKUP_WAITING_KEY) == ""

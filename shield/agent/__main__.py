@@ -35,6 +35,7 @@ import os
 import random
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -650,33 +651,85 @@ async def live_evidence_loop(feed: LiveEvidenceFeed, ipc: IpcServer) -> None:
 # Events stored together. The wait is the most a detection can be late; it is spent only
 # while fewer than EVENT_BATCH_MAX events have arrived.
 EVENT_BATCH_MAX = 50
-EVENT_BATCH_WAIT_S = 0.5
+EVENT_BATCH_WAIT_S = 0.1
 
 
-async def next_event_batch(q: asyncio.Queue, store: Store | None = None) -> list[Event]:
-    """At least one event, then what arrives within EVENT_BATCH_WAIT_S. An event already
-    taken from the queue is stored even if the agent stops during the wait."""
-    batch = [await q.get()]
-    deadline = time.monotonic() + EVENT_BATCH_WAIT_S
-    try:
-        while len(batch) < EVENT_BATCH_MAX:
-            if q.empty():
-                left = deadline - time.monotonic()
-                if left <= 0:
+class EventWriter:
+    """Stores events in worker threads and knows which of those taken from the queue are
+    not stored yet, so that stopping the agent does not lose them."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.waiting: dict[int, Event] = {}      # by id(); the dict keeps the objects alive
+        self._guard = threading.Lock()
+        self._closed = False
+
+    def take(self, ev: Event) -> Event:
+        self.waiting[id(ev)] = ev
+        return ev
+
+    def settle(self, ev: Event) -> None:
+        self.waiting.pop(id(ev), None)
+
+    def many(self, events: list[Event]) -> bool:
+        with self._guard:
+            if self._closed:
+                return False
+            self.store.ingest_events(events)
+            for ev in events:
+                self.settle(ev)
+            return True
+
+    def one(self, ev: Event) -> None:
+        with self._guard:
+            if self._closed:
+                return
+            self.settle(ev)              # one attempt: a failure is accounted for by the caller
+            self.store.ingest_event(ev)
+
+    def close(self) -> None:
+        """Wait for a write that is running, prevent one that is only queued, store the rest."""
+        with self._guard:
+            self._closed = True
+            for ev in list(self.waiting.values()):
+                try:
+                    self.store.ingest_event(ev)
+                except GraphIngestError as exc:
+                    logger.warning(event("event_graph_at_stop_failed", reason=str(exc)[:200]))
+                except (sqlite3.DatabaseError, OSError) as exc:
+                    logger.warning(event("event_at_stop_not_stored", events=len(self.waiting),
+                                         reason=sqlite_errors.describe(exc)[:200]))
                     break
-                await asyncio.sleep(min(left, 0.05))
-                continue
-            batch.append(q.get_nowait())
-    except asyncio.CancelledError:
-        if store is not None:
-            for ev in batch:
-                _best_effort("event_batch_at_stop", store.ingest_event, ev)
-        raise
+            self.waiting.clear()
+
+
+async def next_event_batch(q: asyncio.Queue, writer: EventWriter) -> list[Event]:
+    """At least one event, then what arrives within EVENT_BATCH_WAIT_S."""
+    batch = [writer.take(await q.get())]
+    deadline = time.monotonic() + EVENT_BATCH_WAIT_S
+    while len(batch) < EVENT_BATCH_MAX:
+        if q.empty():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            await asyncio.sleep(min(left, 0.02))
+            continue
+        batch.append(writer.take(q.get_nowait()))
     return batch
 
 
-async def run_event_consumer(
-    event_bus: Bus, alert_bus: Bus, store: Store, detectors: list, ipc: IpcServer,
+async def run_event_consumer(event_bus: Bus, alert_bus: Bus, store: Store, detectors: list, ipc: IpcServer,
+                             *args, **kwargs) -> None:
+    """`_consume_events`; events already taken from the queue are stored when it ends."""
+    writer = EventWriter(store)
+    try:
+        await _consume_events(writer, event_bus, alert_bus, store, detectors, ipc, *args, **kwargs)
+    finally:
+        writer.close()
+
+
+async def _consume_events(
+    writer: EventWriter, event_bus: Bus, alert_bus: Bus, store: Store, detectors: list, ipc: IpcServer,
     live: LiveStats | None = None, exporter_box: dict | None = None,
     evidence_feed: "LiveEvidenceFeed | None" = None,
     governor: PersistenceGovernor | None = None,
@@ -704,16 +757,18 @@ async def run_event_consumer(
     skipped: set[int] = set()                # and of those the governor refused (counted once)
     while True:
         if not pending:
-            batch = await next_event_batch(q, store)
+            batch = await next_event_batch(q, writer)
             pending.extend(batch)
             stored, skipped = set(), set()
             wanted = [ev for ev in batch if governor.should_persist(ev.source, ev.kind)] if len(batch) > 1 else batch
             if len(wanted) < len(batch):
                 skipped = {id(ev) for ev in batch} - {id(ev) for ev in wanted}
+                for refused in (one for one in batch if id(one) in skipped):
+                    writer.settle(refused)
             if len(wanted) > 1 and hasattr(store, "ingest_events"):
                 try:
-                    await asyncio.to_thread(store.ingest_events, wanted)
-                    stored = {id(ev) for ev in wanted}
+                    if await asyncio.to_thread(writer.many, wanted):
+                        stored = {id(ev) for ev in wanted}
                 except Exception as exc:  # noqa: BLE001 — nothing was stored: one by one below, with full accounting
                     logger.info(event("event_batch_split", events=len(wanted), reason=repr(exc)[:200]))
         ev: Event = pending.popleft()
@@ -734,7 +789,7 @@ async def run_event_consumer(
                 persisted_ok = True
                 graph_failures = 0
             elif id(ev) not in skipped and governor.should_persist(ev.source, ev.kind):
-                await asyncio.to_thread(store.ingest_event, ev)
+                await asyncio.to_thread(writer.one, ev)
                 persisted_ok = True
                 graph_failures = 0
         except GraphIngestError as exc:
@@ -766,6 +821,7 @@ async def run_event_consumer(
                 logger.critical(event("telemetry_pause", **{k: v for k, v in change.items() if k != "skipped"}))
             backoff = min(30.0, max(0.5, backoff * 2))
             await asyncio.sleep(backoff)
+        writer.settle(ev)
         if persisted_ok:
             backoff = 0.0
             if governor.record_success(ev.source, ev.kind, ev.ts):
@@ -889,6 +945,8 @@ BACKUP_IDLE_MAX_EVENTS_PER_S = 5.0
 # alone make more than 5 events/s no daily backup would ever run. After this long the
 # backup runs anyway, with its other limits (WAL level, deadline, WAL ceiling, free space).
 BACKUP_IDLE_PATIENCE_S = 6 * 3600
+# The wait counts time while the computer was off, so not in the busy minutes after a start.
+BACKUP_START_GRACE_S = 15 * 60
 BACKUP_WAITING_KEY = "backup_waiting_for_idle_since"
 # Task 082-C alert families, built under the Task 081 storage prefix: SHIELD_STORAGE_* is
 # unsuppressible (UNSUPPRESSIBLE_RULE_PREFIXES) and declared intentional for reports by
@@ -1288,6 +1346,7 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
     """Retention, integrity, and daily backup without pruning forensic evidence."""
     policy = RetentionPolicy.from_env()
     pass_number = 0
+    loop_started = time.monotonic()
     idle_observer: BackupIdleObserver | None = None      # Task 082-C-R2: one per loop
     while True:
         pass_number += 1
@@ -1371,7 +1430,7 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
             last_attempt = float(store.get_baseline("database_last_backup_attempt") or 0)
             backup_due = (time.time() - last_backup >= 86400
                           and time.time() - last_attempt >= BACKUP_RETRY_INTERVAL_S)
-            if not backup_due and store.get_baseline(BACKUP_WAITING_KEY):
+            if time.time() - last_backup < 86400 and store.get_baseline(BACKUP_WAITING_KEY):
                 store.set_baseline(BACKUP_WAITING_KEY, "")      # a backup was made meanwhile
             if live is not None and (idle_observer is None or idle_observer.live is not live):
                 idle_observer = BackupIdleObserver(live)
@@ -1380,7 +1439,9 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                 steps["backup_deferred"] = 0.0
                 store.set_system_health("last_backup", last_backup, "unix_ts", "degraded",
                                         f"daily backup postponed: WAL level {wal_level_text}")
-            elif automatic_backup and backup_due and not idle and not backup_waited_enough(store):
+            elif automatic_backup and backup_due and not idle and not (
+                    backup_waited_enough(store) and idle is False
+                    and time.monotonic() - loop_started >= BACKUP_START_GRACE_S):
                 # Task 082-C-R1 (P-11): due and low WAL, but not idle (or unknown): postponed;
                 # no attempt is recorded, so the next eligible pass tries again.
                 steps["backup_deferred"] = 0.0
@@ -1390,7 +1451,6 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                 step_started = time.monotonic()
                 if not idle:
                     logger.info(event("backup_not_idle", reason="no idle minute found in time", detail=idle_detail))
-                store.set_baseline(BACKUP_WAITING_KEY, "")
                 store.set_baseline("database_last_backup_attempt", str(time.time()))
                 outcome = await run_backup(store, "daily")
                 steps["backup"] = time.monotonic() - step_started

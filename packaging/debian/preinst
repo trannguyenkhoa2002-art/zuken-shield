@@ -44,6 +44,6 @@ fi
 echo "==> [shield-monitor] Sao lưu database trước nâng cấp (có thể mất vài phút; giám sát tạm dừng)"
 python3 -I "$TOOL" backup --db "$DB_PATH"
 python3 -I "$TOOL" compact --db "$DB_PATH" || \
-    echo "!!  [shield-monitor] Chưa nén được database; dữ liệu giữ nguyên / database not compacted, data unchanged" >&2
+    echo "!!  [shield-monitor] Chưa nén được database, xem dòng trên; bản sao lưu vừa kiểm tra vẫn còn / database not compacted, see the line above; the verified copy is kept" >&2
 
 exit 0

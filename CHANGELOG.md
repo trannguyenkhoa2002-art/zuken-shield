@@ -15,7 +15,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The upgrade compacts the database after its verified copy and turns on incremental
   vacuum, so space freed by deletions returns to the disk from now on.
 - Events that arrive together are stored in one transaction (at most 50, waiting at most
-  0.5 s). Measured: about 27 % less written at four events per batch, 42 % at fifty.
+  0.1 s). Measured: 17 % less written at two events per batch, 27 % at four, 42 % at fifty.
 - When the size cap is reached, graph data without evidence goes first and events last.
   In the same test 253,000 events were kept where 3.0.0a12 kept 150,000. Clean-up works
   in short steps, so it no longer holds the database for many seconds.

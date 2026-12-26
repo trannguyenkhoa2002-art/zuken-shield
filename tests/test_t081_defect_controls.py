@@ -305,6 +305,10 @@ class _FullStore:
             raise exc
         self.persisted.append(ev)
 
+    def ingest_events(self, events):                          # all or none, like the real one
+        for ev in events:
+            self.ingest_event(ev)
+
     def __getattr__(self, name):                              # any best-effort health write: ignore
         return lambda *a, **k: None
 

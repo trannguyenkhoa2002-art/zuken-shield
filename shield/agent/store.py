@@ -92,6 +92,10 @@ GRAPH_FIRST_ORPHAN_RATIO = 0.5
 # are not trimmed while a quarter of the scanned nodes is such garbage. (27/12/2026: 40 %
 # of 3.9 million nodes, while 350,000 events were deleted to make room.)
 GRAPH_FIRST_ORPHAN_ENTITY_RATIO = 0.25
+# Only a large sample counts, and only while the database keeps getting smaller: some
+# events create nodes without edges all the time, so on a small graph this garbage comes
+# back before every pass and events would never be trimmed again.
+GRAPH_FIRST_MIN_NODES = 5_000
 # One prune transaction. The whole slice in one held the connection lock for 14 s.
 GRAPH_PRUNE_STEP = 2_000
 # Con trỏ dọn graph, lưu trong `baseline` để một lần khởi động lại không làm
@@ -1081,6 +1085,7 @@ class Store:
             raise ValueError("a read-only Store can neither recover nor migrate")
         self._audit_key = os.environ.get("SHIELD_AUDIT_HMAC_KEY", "").encode()
         self._health_touch: dict[str, float] = {}
+        self._size_cap_node_skip_bytes: int | None = None
         self.recovery: dict | None = None
         # Task 082-C: backups are serialised per Store, cancellable at shutdown, and
         # disabled after an interrupt that did not return (its reader may still be held).
@@ -2826,8 +2831,12 @@ class Store:
                 entities, edges = resolve(ev)
                 if entities or edges:
                     graph.ingest(entities, edges)
-        for source, ts in {ev.source: ev.ts for ev in events}.items():
-            self.touch_collector_event(source, ts)
+        # Committed: a failure from here on must not look like "nothing was stored".
+        try:
+            for source, ts in {ev.source: ev.ts for ev in events}.items():
+                self.touch_collector_event(source, ts)
+        except sqlite3.DatabaseError as exc:
+            logger.warning(event("collector_touch_failed", reason=sqlite_errors.describe(exc)[:200]))
 
     # --- cấu hình xuất log (do người dùng chọn trong Cài đặt) ---
 
@@ -4067,12 +4076,14 @@ class Store:
         # First the edges that deleting events has just orphaned, with at most half of the
         # budget: old edges that stay (incident evidence) can never use up the whole slice.
         expired: tuple[float, int] | None = (0.0, 0)
+        expired_removed = 0
         while expired is not None and total["edges_scanned"] < max_edges // 2:
             with self.conn:
                 step = EvidenceGraph(self.conn).prune_expired(
                     min(GRAPH_PRUNE_STEP, max_edges // 2 - total["edges_scanned"]), expired)
             for key in ("edges_removed", "entities_removed", "edges_scanned"):
                 total[key] += step[key]
+            expired_removed += step["edges_removed"]
             expired = step["next"]
         # Short transactions: the connection lock is free between them, and stopping
         # after any of them leaves a consistent graph and a valid cursor.
@@ -4092,7 +4103,7 @@ class Store:
             older_than_ts = 0.0
         self.set_baseline(GRAPH_PRUNE_CURSOR_KEY, after)
         self.set_baseline(GRAPH_ENTITY_CURSOR_KEY, entity_after)
-        total["complete"] = total["complete"] and expired is None
+        total["complete"] = total["complete"] and (expired is None or not expired_removed)
         return {**total, "next_cursor": after, "next_entity_cursor": entity_after}
 
     def _compact(self, checkpoint: str | None, *, vacuum: bool = False) -> None:
@@ -4364,6 +4375,7 @@ class Store:
             # Lát này có trần (GRAPH_PRUNE_MAX_EDGES) nên không làm lượt dài
             # thêm đáng kể; còn trên trần thì `maintain` báo `more_work` và
             # vòng bảo trì quay lại sau một phút.
+            before_slice = self.database_page_bytes()
             graph = self._prune_graph_slice()
             self._size_cap_graph_pruned = graph
             # Chỉ ưu tiên graph khi graph CHỦ YẾU là rác. Bản trước bỏ qua cắt
@@ -4375,8 +4387,15 @@ class Store:
             removed_edges = int(graph.get("edges_removed", 0) or 0)
             nodes = int(graph.get("entities_scanned", 0) or 0)
             removed_nodes = int(graph.get("orphan_entities_removed", 0) or 0)
-            if ((scanned and removed_edges / scanned >= GRAPH_FIRST_ORPHAN_RATIO)
-                    or (nodes and removed_nodes / nodes >= GRAPH_FIRST_ORPHAN_ENTITY_RATIO)):
+            last_skip = self._size_cap_node_skip_bytes
+            self._size_cap_node_skip_bytes = None
+            mostly_dead_nodes = (
+                nodes >= GRAPH_FIRST_MIN_NODES and removed_nodes / nodes >= GRAPH_FIRST_ORPHAN_ENTITY_RATIO
+                and before_slice - self.database_page_bytes() >= SIZE_CAP_MIN_PROGRESS_BYTES
+                and (last_skip is None or before_slice < last_skip))
+            if mostly_dead_nodes:
+                self._size_cap_node_skip_bytes = before_slice
+            if (scanned and removed_edges / scanned >= GRAPH_FIRST_ORPHAN_RATIO) or mostly_dead_nodes:
                 self._compact("TRUNCATE")
                 break
             deleted = 0
