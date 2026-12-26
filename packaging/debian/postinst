@@ -45,10 +45,8 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
     # Guardian canh chừng agent từ bên ngoài (mục B2). Bật RIÊNG và không
     # coi là lỗi chí mạng: một Guardian không lên được thì Shield vẫn bảo vệ
     # được máy, còn nếu để nó chặn cả lần cài thì người dùng mất luôn agent.
-    if ! systemctl enable --now shield-guardian.timer; then
-        echo "!!  Không bật được shield-guardian.timer — Shield vẫn chạy, nhưng" >&2
-        echo "!!  sẽ KHÔNG phát hiện được việc agent bị dừng trái phép." >&2
-    fi
+    # Its timer starts after the agent (below): started first, it reports the
+    # installation itself as "agent stopped, database missing".
     # Thông báo desktop chạy trong PHIÊN NGƯỜI DÙNG (user unit), không phải
     # từ agent root. `--global` bật nó cho mọi phiên đăng nhập về sau; phiên
     # đang mở cần đăng nhập lại (hoặc `systemctl --user start shield-notify`).
@@ -73,6 +71,11 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
         fi
         sleep 1
     done
+    # Also when the agent is unhealthy: then the guardian is needed most.
+    if ! systemctl enable --now shield-guardian.timer; then
+        echo "!!  Không bật được shield-guardian.timer — Shield vẫn chạy, nhưng" >&2
+        echo "!!  sẽ KHÔNG phát hiện được việc agent bị dừng trái phép." >&2
+    fi
     # Open sessions: the notifier must not keep running the previous release's code.
     if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
         systemctl --machine="$TARGET_USER@.host" --user daemon-reload >/dev/null 2>&1 || true

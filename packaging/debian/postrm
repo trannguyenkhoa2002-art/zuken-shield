@@ -15,6 +15,7 @@ case "$1" in
     remove)
         if command -v systemctl >/dev/null; then
             systemctl disable --now shield-guardian.timer shield-agent.service shield-privileged.service 2>/dev/null || true
+            systemctl reset-failed shield-guardian.service shield-guardian.timer 2>/dev/null || true
             systemctl --global disable shield-notify.service 2>/dev/null || true
             systemctl daemon-reload || true
         fi
@@ -22,6 +23,7 @@ case "$1" in
     purge)
         if command -v systemctl >/dev/null; then
             systemctl disable --now shield-guardian.timer shield-agent.service shield-privileged.service 2>/dev/null || true
+            systemctl reset-failed shield-guardian.service shield-guardian.timer 2>/dev/null || true
             systemctl --global disable shield-notify.service 2>/dev/null || true
             systemctl daemon-reload || true
         fi
