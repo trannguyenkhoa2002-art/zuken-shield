@@ -4,6 +4,9 @@
 Standalone on purpose (standard library only): `preinst` runs it while the OLD
 release is still installed, and the owner runs it before the upgrade.
 
+    settle    installed agent still running, guardian stopped: write the WAL back into
+              the database and empty it. Stopping 3.0.0a11 with a huge WAL is what can
+              make its next start declare a healthy database corrupt.
     check     read-only: is the upgrade safe to start? (exit 0 yes, 3 no)
     prepare   operator step: move backups WITHOUT a verification record into
               backups/legacy-<time>/. Nothing is deleted or declared verified.
@@ -219,6 +222,43 @@ def prepare(db: Path) -> Path | None:
         os.close(held)
 
 
+def wal_bytes(db: Path) -> int:
+    try:
+        return os.stat(f"{db}-wal").st_size
+    except FileNotFoundError:
+        return 0
+
+
+def settle(db: Path, timeout_s: float = 1800, pause_s: float = 2, small: int = 512 * MIB) -> None:
+    """Empty the WAL while the agent keeps writing. PASSIVE never blocks it; the final
+    TRUNCATE waits at most two seconds for its turn and is simply tried again."""
+    if wal_bytes(db) <= small:
+        return
+    deadline = time.monotonic() + timeout_s
+    print(f"write-ahead log: {wal_bytes(db) // MIB} MiB; writing it back (this can take several minutes)", flush=True)
+    connection = sqlite3.connect(f"{db.absolute().as_uri()}?mode=rw", uri=True, timeout=2, isolation_level=None)
+    try:
+        while True:
+            try:
+                _busy, total, done = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                # Nearly everything is in the database: the rest is what arrived meanwhile.
+                if total - done <= 50_000:
+                    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+            if wal_bytes(db) <= small:
+                print(f"write-ahead log: {wal_bytes(db) // MIB} MiB", flush=True)
+                return
+            if time.monotonic() >= deadline:
+                raise Refused(f"the write-ahead log is still {wal_bytes(db) // MIB} MiB: another program keeps reading "
+                              "the database. Close the Shield window and run this again. Do NOT restart "
+                              "shield-agent or the computer before that")
+            time.sleep(pause_s)
+    finally:
+        connection.close()
+
+
 def table_counts(connection: sqlite3.Connection) -> dict[str, int]:
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     return {name: connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
@@ -289,7 +329,7 @@ def backup(db: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zuken Shield upgrade checks")
-    parser.add_argument("command", choices=("check", "prepare", "backup"))
+    parser.add_argument("command", choices=("settle", "check", "prepare", "backup"))
     parser.add_argument("--db", type=Path, default=Path("/var/lib/shield/shield.db"))
     args = parser.parse_args(argv)
     # A terminated copy removes its partial file (the `finally` above).
@@ -298,6 +338,11 @@ def main(argv: list[str] | None = None) -> int:
         print("no existing Shield database: nothing to check or copy")
         return 0
     try:
+        if args.command == "settle":
+            if args.db.is_symlink() or not args.db.is_file():
+                raise Refused(f"{args.db} is not a regular file")
+            settle(args.db)
+            return 0
         if args.command == "check":
             problems = check(args.db)
             for problem in problems:

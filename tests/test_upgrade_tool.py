@@ -163,3 +163,41 @@ def test_a_database_with_a_second_name_is_refused(tmp_path):
     connection.close()
     os.link(db, tmp_path / "other-name")
     assert any("single name" in p for p in tool.check(db))
+
+
+def test_settle_empties_a_large_wal_while_the_agent_keeps_running(db):
+    store = Store(db)
+    store.conn.execute("PRAGMA wal_autocheckpoint=0")
+    store.conn.execute("CREATE TABLE filler(x)")
+    for _ in range(8):
+        with store.conn:
+            store.conn.execute("INSERT INTO filler VALUES (zeroblob(1048576))")
+    assert tool.wal_bytes(db) > 8 * tool.MIB
+    tool.settle(db, timeout_s=20, pause_s=0.05, small=tool.MIB)
+    assert tool.wal_bytes(db) <= tool.MIB
+    store.set_baseline("after", "1")                       # the agent's connection still works
+    assert store.conn.execute("SELECT COUNT(*) FROM filler").fetchone()[0] == 8
+    store.close()
+
+
+def test_settle_refuses_while_a_reader_pins_the_wal_and_loses_nothing(db):
+    store = Store(db)
+    store.conn.execute("CREATE TABLE filler(x)")
+    reader = sqlite3.connect(f"file:{db}?mode=ro", uri=True, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM filler").fetchone()
+    for _ in range(4):
+        with store.conn:
+            store.conn.execute("INSERT INTO filler VALUES (zeroblob(1048576))")
+    with pytest.raises(tool.Refused, match="Do NOT restart"):
+        tool.settle(db, timeout_s=0.3, pause_s=0.05, small=tool.MIB)
+    reader.close()
+    assert store.conn.execute("SELECT COUNT(*) FROM filler").fetchone()[0] == 4
+    store.close()
+
+
+def test_upgrade_script_empties_the_wal_before_anything_stops_the_agent():
+    text = (ROOT / "packaging/upgrade/upgrade.sh").read_text(encoding="utf-8")
+    order = [text.index("systemctl stop shield-guardian.timer shield-guardian.service"), text.index("shield-upgrade\" settle"),
+             text.index("shield-upgrade\" prepare"), text.index("shield-upgrade\" check"), text.index("apt-get -o")]
+    assert order == sorted(order)
