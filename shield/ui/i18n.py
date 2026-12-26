@@ -2850,6 +2850,13 @@ STRINGS: dict[str, tuple[str, str]] = {
         "SQLite báo database có lỗi cấu trúc.",
         "SQLite reported structural damage in the database.",
     ),
+    "alert.SHIELD_MONITORING_PAUSED.title": (
+        "Giám sát vẫn đang tạm dừng", "Shield monitoring is still paused",
+    ),
+    "alert.SHIELD_MONITORING_PAUSED.detail": (
+        "Giám sát đang tạm dừng không thời hạn và sẽ dừng cho tới khi bạn bật lại.",
+        "Monitoring is paused with no end time and stays paused until you resume it.",
+    ),
     # --- Sprint 6 Stage B1: trung tâm điều tra (reference UI) nối dữ liệu agent ---
     # Chỉ trạng thái TRUNG THỰC: đang kết nối / mất kết nối / lỗi / chưa có dữ
     # liệu. Không câu nào được nói "an toàn" chỉ vì agent đang kết nối.

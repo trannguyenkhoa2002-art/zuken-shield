@@ -33,6 +33,9 @@ ALL = "all"
 # thay vì một Shield im lặng mà người dùng tưởng đang chạy.
 MAX_PAUSE_S = 24 * 3600
 DEFAULT_PAUSE_S = 3600.0
+# "Đến khi tôi bật lại" không có trần, nên phải tự nhắc: mỗi 8 giờ — đúng bằng
+# mốc có thời hạn dài nhất trong menu.
+UNLIMITED_REMINDER_S = 8 * 3600
 
 
 def normalize_scopes(scope: str) -> frozenset[str]:
@@ -74,6 +77,7 @@ class MonitoringSwitch:
         self._paused: dict[str, float] = {}  # scope -> resume_ts (0 = vô hạn)
         self._reason = ""
         self._changed_ts = clock()
+        self._next_reminder: float | None = None
 
     # ------------------------------------------------------------------ đọc
     def allows(self, scope: str) -> bool:
@@ -123,6 +127,25 @@ class MonitoringSwitch:
         self._changed_ts = self._clock()
         self._audit("monitoring_resume", {"scope": scope})
         return self.state()
+
+    def unlimited_pause_reminder(self) -> list[str]:
+        """Scope đang tạm dừng KHÔNG thời hạn, nếu đã tới lúc nhắc; không thì [].
+
+        Chỉ nhắc và ghi audit, không tự bật lại: người dùng đã được hứa là việc
+        dừng kéo dài tới khi họ bật lại.
+        """
+        scopes = sorted(scope for scope, resume_ts in list(self._paused.items()) if not resume_ts)
+        if not scopes:
+            self._next_reminder = None
+            return []
+        current = self._clock()
+        if self._next_reminder is None:
+            self._next_reminder = current + UNLIMITED_REMINDER_S
+        if current < self._next_reminder:
+            return []
+        self._next_reminder = current + UNLIMITED_REMINDER_S
+        self._audit("monitoring_still_paused", {"scopes": scopes, "reason": self._reason})
+        return scopes
 
     def _audit(self, action: str, params: dict) -> None:
         if self.store is None:

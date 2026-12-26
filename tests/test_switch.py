@@ -182,3 +182,103 @@ def test_shutting_down_is_audited_before_the_agent_stops():
     branch = branch[: branch.index('elif cmd ==', 5)]
     assert branch.index("add_audit_log") < branch.index("SHUTDOWN.set()")
     assert branch.index("add_forensic_record") < branch.index("SHUTDOWN.set()")
+
+
+# --- tạm dừng không thời hạn phải tự nhắc (S-07) ---
+
+
+def test_an_unlimited_pause_reminds_and_audits_periodically_but_never_resumes():
+    from shield.agent.switch import UNLIMITED_REMINDER_S
+
+    audit = []
+
+    class RecordingStore:
+        def add_audit_log(self, action, params, result):
+            audit.append((action, params))
+
+        def add_forensic_record(self, kind, payload):
+            pass
+
+    clock = [1000.0]
+    monitoring = MonitoringSwitch(RecordingStore(), clock=lambda: clock[0])
+    monitoring.pause("active_scan", reason="mạng trường học")
+    assert monitoring.unlimited_pause_reminder() == []
+    for _ in range(2):
+        clock[0] += UNLIMITED_REMINDER_S
+        assert monitoring.unlimited_pause_reminder() == ["active_scan"]
+        assert monitoring.unlimited_pause_reminder() == [], "nhắc lặp trong cùng một chu kỳ"
+    assert [a for a, _p in audit].count("monitoring_still_paused") == 2
+    assert not monitoring.allows("active_scan"), "lời nhắc không được tự bật lại giám sát"
+
+    monitoring.resume(ALL)
+    clock[0] += 10 * UNLIMITED_REMINDER_S
+    assert monitoring.unlimited_pause_reminder() == []
+
+
+def test_a_timed_pause_never_nags():
+    clock = [1000.0]
+    monitoring = MonitoringSwitch(clock=lambda: clock[0])
+    monitoring.pause(ALL, duration_s=MAX_PAUSE_S)
+    for _ in range(24):
+        assert monitoring.unlimited_pause_reminder() == []
+        clock[0] += 3600
+
+
+def test_the_reminder_reaches_the_user_even_under_a_wildcard_suppression(monkeypatch, tmp_path):
+    import asyncio
+    import contextlib
+    import time
+
+    import shield.agent.__main__ as agent
+    from shield.agent.bus import Bus
+    from shield.agent.store import Store
+
+    class Ipc:
+        def __init__(self):
+            self.alerts = []
+
+        async def broadcast(self, kind, data):
+            if kind == "alert":
+                self.alerts.append(data)
+
+        async def send_to(self, *_args):
+            return True
+
+    notified = []
+
+    async def notify(alert, force=False):
+        notified.append((alert.rule_id, force))
+
+    monkeypatch.setattr(agent.notifier, "notify", notify)
+    monkeypatch.setattr(switch_module, "UNLIMITED_REMINDER_S", 0)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(agent.asyncio, "sleep", lambda s: real_sleep(0.05 if s == 60 else s))
+    store, ipc = Store(tmp_path / "s.db"), Ipc()
+    monitoring = MonitoringSwitch(store)
+    monitoring.pause(ALL)
+
+    async def scenario():
+        await agent.handle_command(
+            {"cmd": "suppression_add", "rule_pattern": "*", "subject_pattern": "*", "hours": 9999,
+             "_peer": {"client_id": "c", "uid": 1000, "pid": 4242}},
+            store, None, None, Bus(), ipc, None, None, None, {}, monitoring, None, None, {})
+        bus = Bus()
+        tasks = [asyncio.create_task(agent.run_alert_consumer(bus, store, ipc)),
+                 asyncio.create_task(agent.pause_reminder_loop(monitoring, bus))]
+        for _ in range(200):
+            await real_sleep(0.02)
+            if ipc.alerts and notified:
+                break
+        for task in tasks:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+    assert ipc.alerts[0]["rule_id"] == "SHIELD_MONITORING_PAUSED"
+    assert notified[0] == ("SHIELD_MONITORING_PAUSED", True)
+    # Suppression luôn có hạn (tối đa 30 ngày) và audit nói rõ CÁI GÌ bị tắt.
+    assert 0 < store.active_suppressions()[0]["expires_ts"] <= time.time() + 720 * 3600
+    recorded = [row for row in store.recent_audit_logs(limit=100) if row["action_id"] == "suppression_add"]
+    assert "uid=1000" in str(recorded[0]) and "rule_pattern" in str(recorded[0])
+    store.close()

@@ -344,8 +344,10 @@ async def broadcast_monitoring_state(ipc: IpcServer, monitoring: MonitoringSwitc
 
 
 # Storage self-protection alerts cannot be silenced by a (wildcard) suppression:
-# a muted WAL/disk alarm is how the 2026-10-05 incident went unnoticed.
-UNSUPPRESSIBLE_RULE_PREFIXES = ("SHIELD_STORAGE_", "SHIELD_EVENT_PERSISTENCE_", "SHIELD_FORENSIC_")
+# a muted WAL/disk alarm is how the 2026-10-05 incident went unnoticed. The same
+# holds for the reminder that monitoring itself is switched off (S-07).
+UNSUPPRESSIBLE_RULE_PREFIXES = (
+    "SHIELD_STORAGE_", "SHIELD_EVENT_PERSISTENCE_", "SHIELD_FORENSIC_", "SHIELD_MONITORING_")
 # Exit status when the database is busy/unavailable at start (EX_TEMPFAIL): systemd
 # restarts within its StartLimit; nothing is renamed or quarantined.
 EXIT_DATABASE_UNAVAILABLE = 75
@@ -1552,6 +1554,20 @@ async def problem_watch_loop(
         except Exception:
             # Vòng lặp báo vấn đề mà tự chết vì một vấn đề thì mất luôn đường báo.
             logger.exception("problem_watch_loop lỗi")
+
+
+async def pause_reminder_loop(monitoring: MonitoringSwitch, alert_bus: Bus) -> None:
+    """Nhắc khi giám sát vẫn đang tạm dừng không thời hạn (S-07)."""
+    while True:
+        await asyncio.sleep(60)
+        scopes = await asyncio.to_thread(monitoring.unlimited_pause_reminder)
+        if scopes:
+            await alert_bus.publish(Alert(
+                now(), "SHIELD_MONITORING_PAUSED", "warning", "Shield monitoring is still paused",
+                f"Paused with no end time: {', '.join(scopes)}. It stays paused until you resume it.",
+                "shield-monitoring", evidence={"observed": True, "scopes": scopes, "notify_always": True},
+                playbook=["snapshot_state"],
+            ))
 
 
 async def tamper_monitor_loop(alert_bus: Bus, store: Store) -> None:
@@ -2964,7 +2980,11 @@ async def handle_command(
         except (TypeError, ValueError):
             hours = 24.0
         if re.fullmatch(r"[A-Z0-9_*?.-]{1,100}", rule_pattern) and len(subject_pattern) <= 300:
-            store.add_suppression(rule_pattern, subject_pattern, time.time() + hours * 3600, str(msg.get("reason", "analyst exception"))[:500])
+            reason = str(msg.get("reason", "analyst exception"))[:500]
+            store.add_audit_log("suppression_add", {
+                "rule_pattern": rule_pattern, "subject_pattern": subject_pattern, "hours": hours,
+                "reason": reason, "principal": principal}, "ok")
+            store.add_suppression(rule_pattern, subject_pattern, time.time() + hours * 3600, reason)
             await ipc.send_to(client_id, "suppression_updated", {"request_id": request_id, "suppressions": store.active_suppressions()})
 
     elif cmd == "fleet_enroll":
@@ -4588,6 +4608,7 @@ async def main_async(args: argparse.Namespace) -> None:
         asyncio.create_task(heartbeat_loop(store, event_bus, alert_bus)),
         asyncio.create_task(tamper_monitor_loop(alert_bus, store)),
         asyncio.create_task(problem_watch_loop(store, alert_bus, ipc, syslog_collector, live)),
+        asyncio.create_task(pause_reminder_loop(monitoring, alert_bus)),
         asyncio.create_task(live_stats_loop(live, ipc)),
         asyncio.create_task(log_export_status_loop(ipc, exporter_box, live)),
         asyncio.create_task(runtime_health_loop(

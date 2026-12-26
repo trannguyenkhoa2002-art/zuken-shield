@@ -433,3 +433,156 @@ def test_the_untranslatable_detail_is_kept_separate(tmp_path):
         validate_directory("/etc")
     assert info.value.detail == "/etc"
     assert info.value.code == "system_dir"
+
+
+# --- tráo thư mục sau khi duyệt (S-09) ---
+
+
+def _swapped(tmp_path, *, parent: bool):
+    """Exporter đã duyệt `home/logs`, rồi tráo `logs` (hoặc `home`) thành
+    symlink sang thư mục nạn nhân có sẵn một file trùng mẫu tên của Shield."""
+    home, victim = tmp_path / "home", tmp_path / "victim"
+    (home / "logs").mkdir(parents=True)
+    (victim / "logs").mkdir(parents=True)
+    target = victim / "logs" if parent else victim
+    precious = target / f"{FILE_PREFIX}1{FILE_SUFFIX}"
+    precious.write_bytes(b"x" * 5000)
+    exporter = LogExporter(ExportConfig(enabled=True, directory=str(home / "logs"), max_bytes=1024))
+    swapped = home if parent else home / "logs"
+    swapped.rename(tmp_path / "moved")
+    swapped.symlink_to(victim)
+    return exporter, target, precious
+
+
+@pytest.mark.parametrize("parent", [False, True])
+def test_a_directory_swapped_for_a_symlink_redirects_nothing(tmp_path, parent):
+    exporter, target, precious = _swapped(tmp_path, parent=parent)
+    before = sorted(p.name for p in target.iterdir())
+    assert exporter.enforce_quota(target=0) == 0
+    assert exporter.used_bytes() == 0
+    assert exporter.write({"a": 1}) is False
+    assert exporter.stats()["file_count"] == 0
+    assert precious.read_bytes() == b"x" * 5000
+    assert sorted(p.name for p in target.iterdir()) == before
+    assert exporter.dropped_lines == 1 and "tượng trưng" in exporter.last_error
+
+
+_EXCHANGE_FOREVER = """
+import ctypes, os, select, sys
+renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+first, second = map(os.fsencode, sys.argv[1:])
+print("ready", flush=True)
+swaps = 0
+while not (swaps % 64 == 0 and select.select([0], [], [], 0)[0]):
+    if renameat2(-100, first, -100, second, 2) != 0:
+        sys.exit(3)
+    swaps += 1
+print(swaps)
+"""
+
+
+def test_a_continuous_swap_race_never_escapes_the_approved_directory(tmp_path, monkeypatch):
+    """Đua thật: một tiến trình khác tráo thư mục <-> symlink liên tục bằng
+    renameat2(RENAME_EXCHANGE) trong khi exporter ghi, xoay vòng và dọn hạn mức."""
+    import subprocess
+    import sys
+    import time as _time
+
+    from shield.agent import log_export
+
+    home, victim = tmp_path / "home", tmp_path / "victim"
+    (home / "logs").mkdir(parents=True)
+    victim.mkdir()
+    planted = [victim / f"{FILE_PREFIX}{n}{FILE_SUFFIX}" for n in range(200)]
+    for path in planted:
+        path.write_bytes(b"x" * 100)
+    (home / "other").symlink_to(victim)
+    exporter = LogExporter(ExportConfig(enabled=True, directory=str(home / "logs"), max_bytes=4096))
+    monkeypatch.setattr(log_export, "ROTATE_BYTES", 1)  # mỗi lần ghi là một lần mở file
+
+    attacker = subprocess.Popen(
+        [sys.executable, "-c", _EXCHANGE_FOREVER, str(home / "logs"), str(home / "other")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert attacker.stdout is not None and attacker.stdout.readline() == "ready\n"
+    wrote = refused = 0
+    try:
+        deadline = _time.monotonic() + 3
+        while _time.monotonic() < deadline:
+            if exporter.write({"a": 1}):
+                wrote += 1
+            else:
+                refused += 1
+            exporter.enforce_quota(target=0)
+    finally:
+        swaps, _ = attacker.communicate(timeout=10)  # đóng stdin = dừng
+    assert attacker.returncode == 0 and int(swaps) > 100
+    assert wrote and refused, "cuộc đua không chạm cả hai trạng thái"
+    assert sorted(victim.iterdir()) == sorted(planted), "root đã ghi hoặc xoá ngoài thư mục được duyệt"
+
+
+@pytest.mark.parametrize("kind", ["hardlink", "fifo"])
+def test_a_planted_file_with_the_next_name_is_not_written(tmp_path, monkeypatch, kind):
+    from shield.agent import log_export
+
+    target, victim = tmp_path / "logs", tmp_path / "victim.txt"
+    target.mkdir()
+    victim.write_text("nội dung gốc")
+    exporter = LogExporter(ExportConfig(enabled=True, directory=str(target)))
+    monkeypatch.setattr(log_export.time, "time", lambda: 1234.0)
+    planted = target / f"{FILE_PREFIX}1234{FILE_SUFFIX}"
+    reader = None
+    if kind == "hardlink":
+        os.link(victim, planted)
+    else:
+        os.mkfifo(planted)
+        reader = os.open(planted, os.O_RDONLY | os.O_NONBLOCK)
+    assert exporter.write({"a": 1}) is False
+    assert victim.read_text() == "nội dung gốc"
+    if reader is not None:
+        os.close(reader)
+
+
+def test_a_directory_that_changed_owner_is_refused(tmp_path, exporter):
+    exporter._owner_uid = os.geteuid() + 1
+    assert exporter.write({"a": 1}) is False
+    assert list((tmp_path / "logs").iterdir()) == []
+
+
+def test_recreating_the_folder_or_deleting_the_file_resumes_the_export(exporter, tmp_path):
+    """Xoá file hay dọn thư mục của mình là việc bình thường của người dùng."""
+    import shutil
+
+    target = tmp_path / "logs"
+    assert exporter.write({"a": 1})
+    for path in target.iterdir():
+        path.unlink()
+    assert exporter.write({"a": 2})
+    assert len(list(target.iterdir())) == 1
+    shutil.rmtree(target)
+    assert exporter.write({"a": 3}) is False
+    target.mkdir()
+    assert exporter.write({"a": 4})
+    assert len(list(target.iterdir())) == 1
+
+
+def test_reconfiguring_within_one_second_keeps_appending(tmp_path, monkeypatch):
+    from shield.agent import log_export
+
+    monkeypatch.setattr(log_export.time, "time", lambda: 1234.0)
+    for value in (1, 2):
+        exporter = LogExporter(ExportConfig(enabled=True, directory=str(tmp_path)))
+        assert exporter.write({"a": value})
+        exporter.close()
+    lines = (tmp_path / f"{FILE_PREFIX}1234{FILE_SUFFIX}").read_text().splitlines()
+    assert [json.loads(line)["a"] for line in lines] == [1, 2]
+
+
+def test_no_descriptor_leaks(exporter):
+    exporter.write({"a": 1})
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(50):
+        exporter.write({"a": 1})
+        exporter.stats()
+        with pytest.raises(ExportPathError):
+            validate_directory(str(exporter.directory / "missing"))
+    assert len(os.listdir("/proc/self/fd")) == before

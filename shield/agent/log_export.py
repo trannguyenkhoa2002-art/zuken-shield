@@ -14,8 +14,10 @@ Bốn lớp chặn, và không lớp nào thừa:
    về đích, tức là nó GIẤU đúng thứ cần phát hiện.
 3. Thư mục đích không được nằm trong danh sách cấm (thư mục hệ thống), và cũng
    không được là thư mục dữ liệu của chính Shield.
-4. Mọi lần mở file dùng `O_NOFOLLOW`: kể cả khi ai đó đặt symlink vào giữa hai
-   lần kiểm, lần ghi vẫn hỏng thay vì ghi nhầm chỗ.
+4. Mỗi thao tác (ghi, đếm, xoá theo hạn mức) tự đi lại đường dẫn từ `/` bằng
+   `openat` + `O_NOFOLLOW` từng cấp (`open_directory`), rồi làm mọi việc qua
+   chính fd thư mục đó. Kiểm và dùng là MỘT đối tượng: tráo thư mục hay bất kỳ
+   thành phần nào thành symlink chỉ làm lần ghi hỏng, không đổi được chỗ ghi.
 
 Hạn mức chỉ tính và chỉ xoá file DO SHIELD TẠO (khớp `shield-log-*.jsonl`).
 Người dùng trỏ vào thư mục Documents của họ thì Shield không được đụng vào bất
@@ -28,9 +30,13 @@ import json
 import logging
 import os
 import shutil
+import stat
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 logger = logging.getLogger("shield.log_export")
 
@@ -103,6 +109,47 @@ class ExportConfig:
         )
 
 
+def open_directory(path: Path) -> int:
+    """Mở `path` từng cấp từ `/`, không theo symlink. Trả về fd (bên gọi đóng).
+
+    `O_NOFOLLOW` trên cả đường dẫn chỉ chặn ở thành phần CUỐI; người dùng tráo
+    một thư mục cha thì nó không thấy. Phải mở từng cấp mới chặn được cả hai.
+    """
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(path.anchor, flags | os.O_RDONLY)
+    walked = Path(path.anchor)
+    parts = path.parts[1:]
+    try:
+        for index, part in enumerate(parts):
+            walked = walked / part
+            access = os.O_RDONLY if index == len(parts) - 1 else os.O_PATH
+            try:
+                child = os.open(part, flags | access, dir_fd=descriptor)
+            except FileNotFoundError as exc:
+                raise ExportPathError("missing", message="thư mục chưa tồn tại — hãy tạo nó trước") from exc
+            except NotADirectoryError as exc:
+                # O_DIRECTORY báo ENOTDIR cho cả symlink lẫn file thường.
+                if _is_link(part, descriptor):
+                    raise ExportPathError("symlink", str(walked),
+                                          f"đường dẫn đi qua liên kết tượng trưng: {walked}") from exc
+                raise ExportPathError("not_a_directory", message="đường dẫn không phải là thư mục") from exc
+            except OSError as exc:
+                raise ExportPathError("unreadable", f"{walked}: {exc}", f"không đọc được {walked}: {exc}") from exc
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _is_link(name: str, dir_fd: int) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
 def validate_directory(raw_path: str, *, shield_data_dir: Path | None = None) -> Path:
     """Kiểm một đường dẫn do người dùng chọn. Ném ExportPathError kèm lý do.
 
@@ -145,13 +192,12 @@ def validate_directory(raw_path: str, *, shield_data_dir: Path | None = None) ->
         # dung lượng database, và hai cơ chế dọn dẹp sẽ giẫm lên nhau.
         raise ExportPathError("shield_data", message="không được trỏ vào thư mục dữ liệu của Shield")
 
-    if not path.exists():
-        raise ExportPathError("missing", message="thư mục chưa tồn tại — hãy tạo nó trước")
-    if not path.is_dir():
-        raise ExportPathError("not_a_directory", message="đường dẫn không phải là thư mục")
-
-    if not os.access(path, os.W_OK):
-        raise ExportPathError("not_writable", message="Shield không có quyền ghi vào thư mục này")
+    descriptor = open_directory(Path(normalised))
+    try:
+        if not os.access(".", os.W_OK, dir_fd=descriptor):
+            raise ExportPathError("not_writable", message="Shield không có quyền ghi vào thư mục này")
+    finally:
+        os.close(descriptor)
     return Path(normalised)
 
 
@@ -167,17 +213,41 @@ class LogExporter:
         self.last_error_detail = ""
         self.written_lines = 0
         self.dropped_lines = 0
-        self._handle = None
+        self._handle: IO[str] | None = None
         self._current: Path | None = None
+        # Chủ của thư mục lúc được duyệt; xem `_directory_fd`.
+        self._owner_uid: int | None = None
         if config.enabled and config.directory:
             try:
                 self.directory = validate_directory(config.directory,
                                                     shield_data_dir=shield_data_dir)
+                with self._directory_fd() as dir_fd:
+                    self._owner_uid = os.fstat(dir_fd).st_uid
             except ExportPathError as exc:
+                self.directory = None
                 self.last_error = str(exc)
                 self.last_error_code = exc.code
                 self.last_error_detail = exc.detail
                 logger.error("Xuất log bị tắt: %s", exc)
+
+    @contextmanager
+    def _directory_fd(self) -> Iterator[int]:
+        """Fd của thư mục đích, mở lại an toàn cho TỪNG thao tác.
+
+        Không giữ một fd suốt đời agent: người dùng xoá rồi tạo lại thư mục là
+        việc bình thường, và fd cũ khi đó trỏ vào một thư mục đã chết. Đổi lại,
+        thư mục mở lại phải vẫn thuộc đúng chủ lúc được duyệt.
+        """
+        if self.directory is None:
+            raise ExportPathError("empty", message="chưa cấu hình thư mục xuất log")
+        descriptor = open_directory(self.directory)
+        try:
+            if self._owner_uid is not None and os.fstat(descriptor).st_uid != self._owner_uid:
+                raise ExportPathError("unreadable", str(self.directory),
+                                      f"thư mục xuất log đã đổi chủ: {self.directory}")
+            yield descriptor
+        finally:
+            os.close(descriptor)
 
     # --- ghi ---
 
@@ -192,14 +262,15 @@ class LogExporter:
             self.last_error = f"không tuần tự hoá được bản ghi: {exc}"
             return False
 
-        if not self._space_available(len(payload) + 1):
-            self.dropped_lines += 1
-            return False
         try:
-            handle = self._open_current()
-            handle.write(payload + "\n")
-            handle.flush()
-        except OSError as exc:
+            with self._directory_fd() as dir_fd:
+                if not self._space_available(len(payload) + 1, dir_fd):
+                    self.dropped_lines += 1
+                    return False
+                handle = self._open_current(dir_fd)
+                handle.write(payload + "\n")
+                handle.flush()
+        except (OSError, ExportPathError) as exc:
             self.dropped_lines += 1
             self.last_error = str(exc)
             self._close()
@@ -207,18 +278,15 @@ class LogExporter:
         self.written_lines += 1
         return True
 
-    def _space_available(self, needed: int) -> bool:
-        used = self.used_bytes()
+    def _space_available(self, needed: int, dir_fd: int) -> bool:
+        used = self._used_bytes(dir_fd)
         if used + needed > self.config.max_bytes:
-            freed = self.enforce_quota(target=self.config.max_bytes - needed)
+            freed = self._enforce_quota(self.config.max_bytes - needed, dir_fd)
             if freed == 0 and used + needed > self.config.max_bytes:
                 self.last_error = "đã chạm hạn mức và không còn file cũ để xoá"
                 return False
-        if self.directory is None:
-            self.last_error = "chưa cấu hình thư mục xuất log"
-            return False
         try:
-            if shutil.disk_usage(self.directory).free < MIN_FREE_BYTES:
+            if shutil.disk_usage(dir_fd).free < MIN_FREE_BYTES:
                 # Hạn mức là trần của Shield, không phải lời hứa còn chỗ trống.
                 self.last_error = "ổ đĩa sắp đầy — tạm dừng ghi log"
                 return False
@@ -226,21 +294,33 @@ class LogExporter:
             pass
         return True
 
-    def _open_current(self):
+    def _open_current(self, dir_fd: int):
         if self._handle is not None and self._current is not None:
             try:
-                if self._current.stat().st_size < ROTATE_BYTES:
+                # Tên trong thư mục phải vẫn là ĐÚNG inode đang mở; nếu không,
+                # file đã bị xoá hoặc thư mục đã bị thay — mở file mới.
+                named = os.stat(self._current.name, dir_fd=dir_fd, follow_symlinks=False)
+                if named.st_size < ROTATE_BYTES and os.path.samestat(named, os.fstat(self._handle.fileno())):
                     return self._handle
             except OSError:
                 pass
             self._close()
         assert self.directory is not None
-        self._current = self.directory / f"{FILE_PREFIX}{int(time.time())}{FILE_SUFFIX}"
-        # O_NOFOLLOW: kể cả khi ai đó đặt symlink vào giữa hai lần kiểm, lần
-        # ghi này hỏng thay vì ghi nhầm chỗ. Agent chạy root nên "ghi nhầm chỗ"
-        # có thể nghĩa là ghi đè một file hệ thống.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-        descriptor = os.open(self._current, flags, 0o640)
+        name = f"{FILE_PREFIX}{int(time.time())}{FILE_SUFFIX}"
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW
+        try:
+            # O_EXCL: file vừa tạo chắc chắn là của Shield.
+            descriptor = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o640, dir_fd=dir_fd)
+        except FileExistsError:
+            # Đổi cấu hình hai lần trong một giây thì trùng tên là hợp lệ, còn
+            # lại là file cài sẵn: hard link tới file hệ thống, FIFO (O_NONBLOCK
+            # để không treo), hay file của người khác. Chỉ ghi tiếp file mình.
+            descriptor = os.open(name, flags | os.O_NONBLOCK, dir_fd=dir_fd)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                os.close(descriptor)
+                raise OSError(f"{name} không phải file do Shield tạo") from None
+        self._current = self.directory / name
         self._handle = os.fdopen(descriptor, "a", encoding="utf-8")
         return self._handle
 
@@ -257,47 +337,65 @@ class LogExporter:
 
     # --- hạn mức ---
 
-    def _own_files(self) -> list[Path]:
-        """Chỉ file DO SHIELD TẠO. Người dùng trỏ vào thư mục Documents của họ
-        thì Shield không được đụng vào bất cứ thứ gì khác trong đó."""
-        if self.directory is None:
-            return []
+    def _own_files(self, dir_fd: int) -> list[tuple[str, int]]:
+        """(tên, kích thước) của file DO SHIELD TẠO, cũ nhất trước. Người dùng
+        trỏ vào thư mục Documents của họ thì Shield không được đụng vào bất cứ
+        thứ gì khác trong đó."""
+        found = []
         try:
-            return sorted(
-                (p for p in self.directory.iterdir()
-                 if p.is_file() and not p.is_symlink()
-                 and p.name.startswith(FILE_PREFIX) and p.name.endswith(FILE_SUFFIX)),
-                key=lambda p: p.name,
-            )
+            for name in os.listdir(dir_fd):
+                if not (name.startswith(FILE_PREFIX) and name.endswith(FILE_SUFFIX)):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    found.append((name, info.st_size))
         except OSError as exc:
             self.last_error = str(exc)
-            return []
+        return sorted(found)
+
+    def _used_bytes(self, dir_fd: int) -> int:
+        return sum(size for _name, size in self._own_files(dir_fd))
 
     def used_bytes(self) -> int:
-        total = 0
-        for path in self._own_files():
-            try:
-                total += path.stat().st_size
-            except OSError:
-                continue
-        return total
+        try:
+            with self._directory_fd() as dir_fd:
+                return self._used_bytes(dir_fd)
+        except (OSError, ExportPathError) as exc:
+            self._note_unavailable(exc)
+            return 0
+
+    def _note_unavailable(self, exc: Exception) -> None:
+        # Chưa cấu hình (hoặc đã bị từ chối) thì giữ nguyên lý do gốc.
+        if self.directory is not None:
+            self.last_error = str(exc)
 
     def enforce_quota(self, target: int | None = None) -> int:
         """Xoá file CŨ NHẤT cho tới khi về dưới hạn mức. Trả về số byte đã giải phóng."""
-        limit = self.config.max_bytes if target is None else max(0, target)
-        files = self._own_files()
-        used = self.used_bytes()
+        limit = self.config.max_bytes if target is None else target
+        try:
+            with self._directory_fd() as dir_fd:
+                return self._enforce_quota(limit, dir_fd)
+        except (OSError, ExportPathError) as exc:
+            self._note_unavailable(exc)
+            return 0
+
+    def _enforce_quota(self, target: int, dir_fd: int) -> int:
+        limit = max(0, target)
+        files = self._own_files(dir_fd)
+        used = sum(size for _name, size in files)
         freed = 0
-        for path in files:
+        for name, size in files:
             if used <= limit:
                 break
-            if path == self._current:
+            if self._current is not None and name == self._current.name:
                 # Không xoá file đang mở: ghi tiếp vào một inode đã bị gỡ tên
                 # nghĩa là dữ liệu biến mất trong im lặng.
                 continue
             try:
-                size = path.stat().st_size
-                path.unlink()
+                os.unlink(name, dir_fd=dir_fd)
             except OSError:
                 continue
             used -= size
@@ -310,14 +408,15 @@ class LogExporter:
 
     def stats(self, *, rate_lines_per_s: float = 0.0, average_line_bytes: int = 0) -> dict:
         """Mọi con số người dùng cần để quyết định hạn mức bao nhiêu là đủ."""
-        files = self._own_files()
-        used = self.used_bytes()
+        files: list[tuple[str, int]] = []
         free = 0
-        if self.directory is not None:
-            try:
-                free = shutil.disk_usage(self.directory).free
-            except OSError:
-                free = 0
+        try:
+            with self._directory_fd() as dir_fd:
+                files = self._own_files(dir_fd)
+                free = shutil.disk_usage(dir_fd).free
+        except (OSError, ExportPathError) as exc:
+            self._note_unavailable(exc)
+        used = sum(size for _name, size in files)
         per_day = rate_lines_per_s * 86400 * max(1, average_line_bytes or 220)
         return {
             "enabled": bool(self.config.enabled),
@@ -327,8 +426,8 @@ class LogExporter:
             "used_bytes": used,
             "used_percent": round(100 * used / self.config.max_bytes, 1) if self.config.max_bytes else 0.0,
             "file_count": len(files),
-            "oldest_file": files[0].name if files else "",
-            "newest_file": files[-1].name if files else "",
+            "oldest_file": files[0][0] if files else "",
+            "newest_file": files[-1][0] if files else "",
             "disk_free_bytes": free,
             "written_lines": self.written_lines,
             "dropped_lines": self.dropped_lines,
