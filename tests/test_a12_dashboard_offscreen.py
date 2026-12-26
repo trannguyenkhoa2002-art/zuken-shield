@@ -173,5 +173,6 @@ def test_a_long_number_is_never_cut_off(live):
     card = window.cards[0]
     width = QFontMetrics(font(card._value_size(), 600)).horizontalAdvance(card._measured)
     assert 75 + width < card.width()
+    window.summary.request()
     client.reply(**{**COUNTS, "events": 12})
     assert card._value_size() == 28
