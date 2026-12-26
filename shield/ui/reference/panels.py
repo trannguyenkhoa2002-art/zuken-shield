@@ -421,9 +421,11 @@ class NavRail(Panel):
     destination says so instead of pretending to open something."""
 
     unavailable = Signal(str)
+    home = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, radius=10)
+        self.current = "Overview"
         self.items: dict[str, NavItem] = {}
         self.sections: list[QLabel] = []
         for text, icon, kind in NAV:
@@ -447,10 +449,17 @@ class NavRail(Panel):
             self.items[name].setToolTip(tooltip)
 
     def _clicked(self, text: str) -> None:
-        for name, item in self.items.items():
-            item.setChecked(name == "Overview")
+        self.set_current(self.current)       # a click alone changes nothing: the page does
         if text != "Overview":
             self.unavailable.emit(text)
+        else:
+            self.home.emit()
+
+    def set_current(self, name: str) -> None:
+        """Mark the page shown now; "" when it has no entry of its own."""
+        self.current = name
+        for key, item in self.items.items():
+            item.setChecked(key == name)
 
     def resizeEvent(self, _event) -> None:  # noqa: N802
         top = tk.GEOMETRY["rail"][1]

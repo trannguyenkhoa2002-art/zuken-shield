@@ -2870,7 +2870,7 @@ STRINGS: dict[str, tuple[str, str]] = {
     "ref.agent.connecting_sub": ("Socket cục bộ", "Local socket"),
     "ref.agent.connected": ("Đã kết nối agent", "Agent connected"),
     # B1-R5: the DASHBOARD sends queries only; the socket, the agent and the
-    # full Shield application are not made read-only by it.
+    # Shield pages are not made read-only by it.
     "ref.agent.connected_sub": ("Bảng chỉ gửi truy vấn", "Dashboard queries only"),
     "ref.agent.monitoring_unknown": ("Chưa rõ giám sát", "Monitoring not checked"),
     "ref.agent.paused": ("Giám sát tạm dừng", "Monitoring paused"),
@@ -2882,12 +2882,12 @@ STRINGS: dict[str, tuple[str, str]] = {
         "Trạng thái kết nối tới agent Shield. Kết nối được KHÔNG có nghĩa là máy an toàn.\n"
         "Bảng điều khiển chỉ gửi truy vấn tìm kiếm và xem chi tiết; agent ghi nhật ký kiểm toán "
         "bắt buộc cho mỗi truy vấn.\n"
-        "Mở màn hình Shield từ đây sẽ mở ứng dụng Shield đầy đủ, với các chức năng sẵn có theo "
+        "Các trang Shield mở trong cùng cửa sổ này có các chức năng sẵn có theo "
         "quyền hiện có.",
         "Connection to the Shield agent. Being connected does NOT mean the machine is secure.\n"
         "This dashboard sends search and detail queries only; the agent records the required "
         "audit of every query.\n"
-        "Opening Shield screens from here launches the full Shield application, with its existing "
+        "The Shield pages opened in this window keep their existing "
         "capabilities under existing permissions.",
     ),
     "ref.recent.status.waiting": ("Chờ kết nối agent", "Waiting for agent connection"),
@@ -2979,12 +2979,12 @@ STRINGS: dict[str, tuple[str, str]] = {
     "ref.inspector.open": ("Mở", "Open"),
     "ref.inspector.none_linked": ("Không có liên kết", "None linked"),
     "ref.inspector.explorer_tip": (
-        "Mở event này trong Expert Evidence của ứng dụng Shield đầy đủ (Event Inspector có sẵn).",
-        "Open this event in Expert Evidence of the full Shield application (the existing Event Inspector).",
+        "Mở event này trong Expert Evidence (Event Inspector có sẵn).",
+        "Open this event in Expert Evidence (the existing Event Inspector).",
     ),
     "ref.inspector.investigation_tip": (
-        "Mở dòng thời gian điều tra của sự cố liên kết đầu tiên trong ứng dụng Shield đầy đủ: {incident}",
-        "Open the investigation timeline of the first linked incident in the full Shield application: {incident}",
+        "Mở dòng thời gian điều tra của sự cố liên kết đầu tiên: {incident}",
+        "Open the investigation timeline of the first linked incident: {incident}",
     ),
     "ref.metric.unavailable": ("Chưa có dữ liệu", "Not available"),
     "ref.metric.unavailable_tip": (
@@ -3020,17 +3020,17 @@ STRINGS: dict[str, tuple[str, str]] = {
     ),
     "ref.types.unavailable": ("Chưa có dữ liệu", "Not available"),
     "ref.nav.full_app": (
-        "{name} — mở ứng dụng Shield đầy đủ, với các chức năng sẵn có theo quyền hiện có.",
-        "{name} — opens the full Shield application, with its existing capabilities under existing permissions.",
+        "{name} — mở ngay trong cửa sổ này, theo quyền hiện có.",
+        "{name} — opens in this window, under existing permissions.",
     ),
     "ref.nav.unavailable": ("{name} chưa có trong phiên bản này.", "{name} is not available in this version."),
-    "ref.nav.failed": ("Không mở được cửa sổ Shield: {reason}", "Could not open the Shield window: {reason}"),
+    "ref.nav.failed": ("Không mở được các trang Shield: {reason}", "Could not open the Shield pages: {reason}"),
     "ref.nav.waiting": (
-        "Đang chờ cửa sổ Shield kết nối agent…", "Waiting for the Shield window to connect to the agent…",
+        "Đang chờ các trang Shield kết nối agent…", "Waiting for the Shield pages to connect to the agent…",
     ),
     "ref.nav.timeout": (
-        "Cửa sổ Shield chưa kết nối được agent — chưa mở được event.",
-        "The Shield window could not reach the agent — the event was not opened.",
+        "Các trang Shield chưa kết nối được agent — chưa mở được event.",
+        "The Shield pages could not reach the agent — the event was not opened.",
     ),
     # --- Stage B2: investigation handoffs --------------------------------------------
     "ref.nav.around_refused": (
@@ -3044,30 +3044,30 @@ STRINGS: dict[str, tuple[str, str]] = {
         " types that window has seen). Its category is shown; no search was sent.",
     ),
     "ref.nav.catalog_exact": (
-        "Đã mở trong ứng dụng Shield đầy đủ: tìm theo danh mục event cho {kind} từ nguồn {source}.",
-        "Opened in the full Shield application: Event Catalog search for {kind} from {source}.",
+        "Đã mở: tìm theo danh mục event cho {kind} từ nguồn {source}.",
+        "Opened: Event Catalog search for {kind} from {source}.",
     ),
     "ref.nav.catalog_any_source": (
-        "Đã mở trong ứng dụng Shield đầy đủ: tìm theo danh mục event cho {kind} từ mọi nguồn"
+        "Đã mở: tìm theo danh mục event cho {kind} từ mọi nguồn"
         " (nguồn {source} chưa có trong danh mục đó).",
-        "Opened in the full Shield application: Event Catalog search for {kind} from any source"
+        "Opened: Event Catalog search for {kind} from any source"
         " (source {source} is not listed in that catalog yet).",
     ),
     "ref.nav.catalog_kind": (
-        "Đã mở trong ứng dụng Shield đầy đủ: tìm theo danh mục event cho {kind}.",
-        "Opened in the full Shield application: Event Catalog search for {kind}.",
+        "Đã mở: tìm theo danh mục event cho {kind}.",
+        "Opened: Event Catalog search for {kind}.",
     ),
     "ref.nav.already_open": (
-        "Đã mở sẵn trong ứng dụng Shield đầy đủ — không mở lại.",
-        "Already open in the full Shield application — not opened again.",
+        "Đã mở sẵn — không mở lại.",
+        "Already open — not opened again.",
     ),
     "ref.nav.opened_around": (
-        "Đã mở trong ứng dụng Shield đầy đủ: dòng thời gian quanh event {event}.",
-        "Opened in the full Shield application: timeline around event {event}.",
+        "Đã mở: dòng thời gian quanh event {event}.",
+        "Opened: timeline around event {event}.",
     ),
     "ref.nav.opened_incident": (
-        "Đã mở trong ứng dụng Shield đầy đủ: cuộc điều tra sự cố {incident}.",
-        "Opened in the full Shield application: investigation of incident {incident}.",
+        "Đã mở: cuộc điều tra sự cố {incident}.",
+        "Opened: investigation of incident {incident}.",
     ),
     "ref.nav.incident_missing": (
         "Sự cố {incident}: không tìm thấy bản ghi đã lưu. Không gửi tìm kiếm dòng thời gian nào.",
@@ -3097,8 +3097,8 @@ STRINGS: dict[str, tuple[str, str]] = {
     "ref.timeline.occurred": ("Thời điểm xảy ra: {time}", "Occurred: {time}"),
     "ref.timeline.received": ("Shield nhận lúc: {time}", "Received by Shield: {time}"),
     "ref.timeline.open_hint": (
-        "⤢  Mở dòng thời gian điều tra quanh event này trong ứng dụng Shield đầy đủ.",
-        "⤢  Open the investigation timeline around this event in the full Shield application.",
+        "⤢  Mở dòng thời gian điều tra quanh event này.",
+        "⤢  Open the investigation timeline around this event.",
     ),
     "ref.timeline.no_time": (
         "Không có thời điểm xảy ra dùng được — không có dòng thời gian quanh event này; không gửi gì.",
@@ -3111,9 +3111,9 @@ STRINGS: dict[str, tuple[str, str]] = {
         " rows). Shield's investigation timeline is bounded too and says when it is incomplete.",
     ),
     "ref.timeline.button": (
-        "Mở dòng thời gian quanh event này trong ứng dụng Shield đầy đủ (cửa sổ có giới hạn; không phải"
+        "Mở dòng thời gian quanh event này (cửa sổ có giới hạn; không phải"
         " toàn bộ cuộc điều tra).",
-        "Open the timeline around this event in the full Shield application (bounded window; not a"
+        "Open the timeline around this event (bounded window; not a"
         " complete investigation).",
     ),
     "ref.timeline.button_disabled": (
@@ -3129,9 +3129,9 @@ STRINGS: dict[str, tuple[str, str]] = {
     "ref.types.open_hint": ("Bấm để xem trong danh mục Shield.", "Click to show it in the Shield catalog."),
     "ref.types.unclassified_hint": ("Loại chưa phân loại.", "Unclassified type."),
     "ref.types.tip": (
-        "Mở danh mục event ĐÃ CÓ trong ứng dụng Shield đầy đủ ở loại này (đúng nguồn nếu danh mục đó đã"
+        "Mở danh mục event ĐÃ CÓ ở loại này (đúng nguồn nếu danh mục đó đã"
         " liệt kê, nếu không thì mọi nguồn) và chạy tìm kiếm có giới hạn của nó. Không tính số đếm nào.",
-        "Opens the existing Event Catalog in the full Shield application on this type (the exact source when"
+        "Opens the existing Event Catalog on this type (the exact source when"
         " that catalog lists it, otherwise any source) and runs its bounded search. No counts are computed.",
     ),
     "ref.types.tip_disabled": (

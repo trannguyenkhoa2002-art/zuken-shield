@@ -12,6 +12,8 @@ release is still installed, and the owner runs it before the upgrade.
               backups/legacy-<time>/. Nothing is deleted or declared verified.
     backup    services stopped: a compact copy, integrity-checked, published
               without replacing anything, and recorded like the agent's own backups.
+    compact   after `backup`: give the free pages inside the database back to the disk and
+              let the agent do so from now on. Optional: a failure changes nothing.
 
 The record format and file names are those of shield/agent/backup.py (Task 082-C);
 tests/test_upgrade_tool.py keeps both in step.
@@ -328,9 +330,37 @@ def backup(db: Path) -> Path:
         os.close(held)
 
 
+def compact(db: Path) -> str:
+    """A database created before Task 082-B has auto_vacuum=NONE: deleted rows leave free
+    pages that no later release can return. VACUUM is one transaction, so an interruption
+    leaves the old content."""
+    before = db.stat().st_size
+    vfs = os.statvfs(db.parent)
+    # The temporary copy and the WAL each take up to the size of the database.
+    if vfs.f_bavail * vfs.f_frsize < 2 * before + 2048 * MIB:
+        raise Refused("not enough free disk space to compact the database")
+    os.environ["SQLITE_TMPDIR"] = str(db.parent)     # /tmp may be a RAM disk
+    connection = sqlite3.connect(f"{db.absolute().as_uri()}?mode=rw", uri=True, timeout=30, isolation_level=None)
+    try:
+        def pragma(name: str) -> int:
+            return connection.execute(f"PRAGMA {name}").fetchone()[0]
+        if pragma("auto_vacuum") == 2 and pragma("freelist_count") * 10 < pragma("page_count"):
+            return "the database is already compact"
+        expected = (table_counts(connection), pragma("user_version"))
+        connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        connection.execute("VACUUM")
+        if (table_counts(connection), pragma("user_version")) != expected:
+            raise Refused("the compacted database differs; restore the pre-upgrade copy")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        after = pragma("page_count") * pragma("page_size")
+    finally:
+        connection.close()
+    return f"database compacted: {before // MIB} MiB -> {after // MIB} MiB"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zuken Shield upgrade checks")
-    parser.add_argument("command", choices=("settle", "check", "prepare", "backup"))
+    parser.add_argument("command", choices=("settle", "check", "prepare", "backup", "compact"))
     parser.add_argument("--db", type=Path, default=Path("/var/lib/shield/shield.db"))
     args = parser.parse_args(argv)
     # A terminated copy removes its partial file (the `finally` above).
@@ -343,6 +373,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.db.is_symlink() or not args.db.is_file():
                 raise Refused(f"{args.db} is not a regular file")
             settle(args.db)
+            return 0
+        if args.command == "compact":
+            print(compact(args.db))
             return 0
         if args.command == "check":
             problems = check(args.db)

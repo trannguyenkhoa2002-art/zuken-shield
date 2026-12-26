@@ -619,6 +619,9 @@ NAV_DESTINATIONS = {
     "Reports": "reports_tab",
     "Settings": "settings_tab",
     "About": "help_tab",
+    "Search": "evidence_tab",        # its filter boxes are the search
+    "Filters": "evidence_tab",
+    "Forensics": "advanced_tab",     # forensic record search and cases (Security Center)
     "Alerts": "alerts_tab",          # top-bar bell (no rail entry)
 }
 CONNECT_WAIT_MS = 5000
@@ -648,6 +651,16 @@ def _default_main_window_factory():
     # Scoped to that window: the approved reference window keeps its own look.
     window.setStyleSheet(QSS)
     return window
+
+
+def embedded_pages(host):
+    """The same existing pages, placed inside the Command Center (one window)."""
+    from shield.ui.__main__ import MainWindow
+    from shield.ui.theme import COMMAND_CENTER_STYLES
+
+    pages = MainWindow()
+    pages.embed(host, COMMAND_CENTER_STYLES)
+    return pages
 
 
 def _investigation_open(tab, target: str, key: str) -> bool:
@@ -742,6 +755,7 @@ class ShieldNavigator(QObject):
     """
 
     message = Signal(str)       # user-visible notice (failure / waiting)
+    page_shown = Signal(str)    # attribute of the page now visible (every kind of navigation)
 
     def __init__(self, factory: Any = None, parent=None) -> None:
         super().__init__(parent)
@@ -870,6 +884,7 @@ class ShieldNavigator(QObject):
         window.show()
         window.raise_()
         window.activateWindow()
+        self.page_shown.emit(attr)
         return True
 
     def open_page(self, name: str) -> bool:

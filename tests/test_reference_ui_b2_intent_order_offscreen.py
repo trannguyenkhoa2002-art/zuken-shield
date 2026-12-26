@@ -147,7 +147,7 @@ def test_codex_counterexample_around_a_then_connected_around_b(app, race):
     assert [d["event_id"] for d in sent(sends, window, "expert_get_event")] == ["ev-usb-3"]
     assert tab.timeline.model.anchor["event_id"] == "ev-usb-3" and tab._detail.event_id == "ev-usb-3"
     assert nav._queued == [] and not nav._wait.isActive()
-    assert messages[-1] == "Opened in the full Shield application: timeline around event ev-usb-3."
+    assert messages[-1] == "Opened: timeline around event ev-usb-3."
     settle_and_poke(app, nav, window)
     assert [d["event_id"] for d in sent(sends, window, "expert_get_event")] == ["ev-usb-3"]
     assert len(sent(sends, window, "expert_search_events")) == 1
@@ -306,7 +306,7 @@ def test_timeout_then_retry_runs_the_current_request_once(app, race):
     nav.open_incident(info["incident_id"], "ev-ssh-1")
     window = nav.window
     nav._wait.timeout.emit()
-    assert nav._queued == [] and messages[-1].startswith("The Shield window could not reach the agent")
+    assert nav._queued == [] and messages[-1].startswith("The Shield pages could not reach the agent")
     assert sent(sends, window, "expert_search_events") == []             # timeout is not success
     nav.open_incident(info["incident_id"], "ev-ssh-1")                    # retry
     window.client.connection_status.emit(True)

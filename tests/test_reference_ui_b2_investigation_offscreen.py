@@ -412,7 +412,7 @@ def test_catalog_handoff_runs_the_existing_catalog_search(app, navigator):
     assert searches[0]["kind"] == "process_exec" and searches[0]["source"] == ""   # auditd not listed yet
     assert tab._exact_bindings["kind"] == ("process_exec", "process_exec")
     assert "from any source (source auditd is not listed" in messages[-1]
-    assert messages[-1].startswith("Opened in the full Shield application")
+    assert messages[-1].startswith("Opened: ")
     # once that window has seen the pair, the exact source is used
     tab.on_event(ev("live-1", kind="process_exec", source="auditd", ts=time.time()))
     assert nav.open_catalog("process_exec", "auditd")
@@ -453,7 +453,7 @@ def test_around_handoff_uses_the_existing_timeline_and_inspector(app, navigator)
     searches, details = expert(window, "expert_search_events"), expert(window, "expert_get_event")
     assert len(searches) == 1 and searches[0]["incident_id"] == "" and searches[0]["limit"] <= 100
     assert [d["event_id"] for d in details] == ["ev-proc-2"]
-    assert messages[-1] == "Opened in the full Shield application: timeline around event ev-proc-2."
+    assert messages[-1] == "Opened: timeline around event ev-proc-2."
     # repeated click: nothing relaunched
     assert nav.open_around(anchor)
     assert len(expert(window, "expert_search_events")) == 1 and len(expert(window, "expert_get_event")) == 1
@@ -481,7 +481,7 @@ def test_incident_handoff_preserves_event_and_does_not_duplicate(app, navigator)
     assert [s["incident_id"] for s in searches] == [incident]
     assert [d["event_id"] for d in details] == ["ev-ssh-1"]               # selected event kept
     assert tab._context.incident_id == incident and tab._context.record is not None
-    assert messages[-1] == f"Opened in the full Shield application: investigation of incident {incident}."
+    assert messages[-1] == f"Opened: investigation of incident {incident}."
     for _ in range(3):                                                     # repeated clicks
         assert nav.open_incident(incident, "ev-ssh-1")
     assert len(expert(window, "expert_search_events")) == 1 and len(expert(window, "expert_get_event")) == 1
@@ -601,7 +601,7 @@ def test_connection_loss_during_handoff_times_out_without_sending(app, navigator
     window.client.connection_status.emit(False)                            # lost before connecting
     assert len(nav._queued) == 1 and expert(window, "expert_search_events") == []
     nav._wait.timeout.emit()                                               # the existing give-up path
-    assert nav._queued == [] and messages[-1].startswith("The Shield window could not reach the agent")
+    assert nav._queued == [] and messages[-1].startswith("The Shield pages could not reach the agent")
     window.client.connection_status.emit(True)                             # late connection: nothing replays
     assert expert(window, "expert_search_events") == [] and expert(window, "expert_get_event") == []
 

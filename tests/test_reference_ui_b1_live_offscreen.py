@@ -394,7 +394,7 @@ def test_live_toggle_follows_existing_mode_rules(app, live):
 # --- navigation --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["Forensics", "Search", "Filters", "Indicators"])
+@pytest.mark.parametrize("name", ["Indicators"])
 def test_unsupported_navigation_says_unavailable(app, live, name):
     win, _client = live
     win.rail.items[name].click()
@@ -414,7 +414,7 @@ def test_navigator_failure_is_reported(app, live):
     nav = ShieldNavigator(factory=broken)
     nav.message.connect(messages.append)
     assert nav.open_page("Incidents") is False
-    assert messages == ["Could not open the Shield window: database unavailable"]
+    assert messages == ["Could not open the Shield pages: database unavailable"]
 
 
 @pytest.fixture
@@ -452,14 +452,14 @@ def test_navigation_opens_existing_destinations(app, live, fixture_db, monkeypat
         assert nav.open_event("ev-ssh-1")
         main = nav.window
         assert main.tabs.currentIndex() == _locate_widget(main.tabs, main.evidence_tab)[0]
-        assert opened == [] and messages[-1].startswith("Waiting for the Shield window")
+        assert opened == [] and messages[-1].startswith("Waiting for the Shield pages")
         main.client.connection_status.emit(True)                            # existing window connects
         assert opened == ["ev-ssh-1"]
         assert nav.open_incident(info["incident_id"])                      # already connected
         assert incidents == [info["incident_id"]]
         assert nav.open_page("Incidents")
         assert main.tabs.currentIndex() == _locate_widget(main.tabs, main.incidents_tab)[0]
-        assert not nav.open_page("Forensics")
+        assert not nav.open_page("Indicators")
     finally:
         nav.close()
 

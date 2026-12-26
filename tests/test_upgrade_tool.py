@@ -202,3 +202,56 @@ def test_upgrade_script_empties_the_wal_before_anything_stops_the_agent():
              text.index("shield-upgrade\" prepare"), text.index("shield-upgrade\" check"), text.index("apt-get -o")]
     assert order == sorted(order)
     assert order[-1] < text.index("systemctl start shield-guardian.timer\n    GUARDIAN_STOPPED="), "started again on success"
+
+
+def old_database(db, rows=4000):
+    """As created before Task 082-B: auto_vacuum=NONE, half of it free pages."""
+    raw = sqlite3.connect(db, isolation_level=None)
+    raw.execute("PRAGMA auto_vacuum=NONE")
+    raw.execute("VACUUM")
+    raw.execute("BEGIN")
+    raw.executemany("INSERT INTO baseline(key, value, set_ts) VALUES (?, ?, 1)", ((f"k{i}", "x" * 3000) for i in range(rows)))
+    raw.execute("COMMIT")
+    raw.execute("DELETE FROM baseline WHERE key LIKE 'k%' AND rowid % 2")
+    assert raw.execute("PRAGMA auto_vacuum").fetchone() == (0,)
+    raw.close()
+
+
+def test_compact_returns_free_space_keeps_every_row_and_lets_the_agent_reclaim(db, capsys):
+    old_database(db)
+    raw = sqlite3.connect(db)
+    rows = raw.execute("SELECT key, value FROM baseline ORDER BY key").fetchall()
+    raw.close()
+    before = db.stat().st_size
+    mode = db.stat().st_mode
+    assert tool.main(["compact", "--db", str(db)]) == 0
+    assert db.stat().st_size < before * 0.6 and db.stat().st_mode == mode
+    assert not [n for n in os.listdir(db.parent) if n.startswith("etilqs")]
+    store = Store(db, allow_migration=True)
+    assert store.storage_reclamation_status()["reclamation_supported"]
+    assert store.conn.execute("SELECT key, value FROM baseline ORDER BY key").fetchall() == rows
+    store.close()
+    assert tool.main(["compact", "--db", str(db)]) == 0 and "already compact" in capsys.readouterr().out
+
+
+def test_compact_without_space_or_with_a_busy_database_changes_nothing(db, monkeypatch):
+    old_database(db, 400)
+    size = db.stat().st_size
+    real = os.statvfs(db.parent)
+    with monkeypatch.context() as m:
+        m.setattr(tool.os, "statvfs", lambda _p: os.statvfs_result((4096, 4096, 10, 1, 1, *real[5:10])))
+        assert tool.main(["compact", "--db", str(db)]) == 3
+    connect = sqlite3.connect
+    writer = connect(db, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(tool.sqlite3, "connect", lambda *a, **k: connect(*a, **{**k, "timeout": 0.1}))
+    assert tool.main(["compact", "--db", str(db)]) == 3
+    writer.execute("ROLLBACK")
+    writer.close()
+    assert db.stat().st_size == size
+
+
+def test_preinst_compacts_only_after_the_verified_copy_and_never_fails_on_it():
+    text = (ROOT / "packaging/debian/preinst").read_text()
+    copy, shrink = text.index('"$TOOL" backup'), text.index('"$TOOL" compact')
+    assert copy < shrink and text[shrink:].splitlines()[0].endswith("|| \\")

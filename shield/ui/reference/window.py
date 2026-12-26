@@ -38,6 +38,10 @@ from shield.ui.reference.panels import (
 
 MODE_SYNTHETIC = "synthetic"
 MODE_LIVE = "live"
+# Page attribute → rail entry marked while it is shown. Several entries lead to the
+# evidence page; the one that was clicked stays marked.
+PAGE_RAIL = {"evidence_tab": "Explorer", "incidents_tab": "Incidents", "reports_tab": "Reports",
+             "settings_tab": "Settings", "help_tab": "About", "advanced_tab": "Forensics"}
 
 
 class ReferenceWindow(QWidget):
@@ -71,7 +75,9 @@ class ReferenceWindow(QWidget):
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.toast.hide)
+        self.pages: Any = None          # the Shield pages, built on first use (live mode)
         self.rail.unavailable.connect(self._unavailable)
+        self.rail.home.connect(self._show_dashboard)
         for callout in self.globe.callouts:
             callout.activated.connect(lambda name: self._unavailable(f"{name} live details"))
         self.topbar.minimize_requested.connect(self.showMinimized)
@@ -125,7 +131,8 @@ class ReferenceWindow(QWidget):
                                      disabled_tip=t("ref.nav.unavailable").format(name="—"))
         self.inspector.show_content(inspector_content("idle", None))
         if self.navigator is None:
-            self.navigator = ShieldNavigator(parent=self)
+            self.navigator = ShieldNavigator(factory=self._build_pages, parent=self)
+            self.navigator.page_shown.connect(self._on_page_shown)
         self.navigator.message.connect(self._notice)
         for name in self.rail.items:
             if name != "Overview":
@@ -236,9 +243,57 @@ class ReferenceWindow(QWidget):
         from shield.ui.i18n import t
 
         if self.navigator is not None and self.navigator.available(name):
-            self.navigator.open_page(name)
+            if self.navigator.open_page(name) and self.pages is not None:
+                if name in self.rail.items:
+                    self.rail.set_current(name)
+                if name == "Timeline":
+                    self.pages.evidence_tab.reveal_investigation()
         else:
             self._notice(t("ref.nav.unavailable").format(name=name))
+
+    # --- the Shield pages inside this window ------------------------------------------
+
+    def _build_pages(self):
+        """All existing Shield pages, placed where the dashboard is. One window."""
+        from shield.ui.reference.live import embedded_pages
+
+        self.pages = pages = embedded_pages(self)
+        self._place_pages()
+        pages.tabs.currentChanged.connect(self._sync_rail)
+        for section in pages._section_tabs:
+            section.currentChanged.connect(self._sync_rail)
+        return pages
+
+    def _dashboard(self) -> list[QWidget]:
+        return [*self.cards, self.globe, self.recent, self.timeline, self.health, self.inspector, self.top_types]
+
+    def _on_page_shown(self, _attr: str) -> None:
+        for widget in self._dashboard():     # hidden, so the globe stops drawing too
+            widget.hide()
+        self._sync_rail()
+        self.toast.raise_()
+
+    def _show_dashboard(self) -> None:
+        if self.pages is None or not self.pages.isVisible():
+            return
+        self.pages.hide()
+        for widget in self._dashboard():
+            widget.show()
+        self.globe.lower()
+        self.rail.set_current("Overview")
+
+    def _sync_rail(self, _index: int = 0) -> None:
+        if self.pages is None or self.pages.isHidden():
+            return
+        page = self.pages.current_page()
+        attr = next((a for a in PAGE_RAIL if getattr(self.pages, a) is page), "")
+        if attr == "evidence_tab" and self.rail.current in ("Events", "Timeline", "Search", "Filters"):
+            return
+        self.rail.set_current(PAGE_RAIL.get(attr, ""))
+
+    def _place_pages(self) -> None:
+        if self.pages is not None:
+            self.pages.setGeometry(228, 90, self.width() - 228 - 17, self.height() - 90 - 17)
 
     def _search(self) -> None:
         text = self.topbar.search.text().strip()
@@ -336,6 +391,7 @@ class ReferenceWindow(QWidget):
         types_y = h - 21 - types_h
         self.top_types.setGeometry(right_x, types_y, right_w, types_h)
         self.inspector.setGeometry(right_x, 249, right_w, types_y - 9 - 249)
+        self._place_pages()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)

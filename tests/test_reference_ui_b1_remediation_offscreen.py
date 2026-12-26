@@ -244,7 +244,7 @@ def test_r1_agent_error_reason_and_notices_render_literally(app, lang):
         nav = ShieldNavigator(factory=broken)
         nav.message.connect(win._notice)
         nav.open_page("Incidents")
-        assert_renders_literally(app, win.toast, "Could not open the Shield window: <b>db</b> unavailable")
+        assert_renders_literally(app, win.toast, "Could not open the Shield pages: <b>db</b> unavailable")
     finally:
         win.close()
 
@@ -879,12 +879,12 @@ def test_r5_scope_wording_in_both_languages(app, lang):
             tip = tooltip_shows(win.topbar.agent_title.toolTip())
             if code == "en":
                 for phrase in ("does NOT mean the machine is secure", "search and detail queries only",
-                               "audit", "full Shield application", "existing permissions"):
+                               "audit", "Shield pages opened in this window", "existing permissions"):
                     assert phrase in tip, phrase
-                assert "full Shield application" in win.rail.items["Incidents"].toolTip()
+                assert "opens in this window" in win.rail.items["Incidents"].toolTip()
             else:
                 for phrase in ("KHÔNG có nghĩa là máy an toàn", "chỉ gửi truy vấn", "kiểm toán",
-                               "ứng dụng Shield đầy đủ"):
+                               "trong cùng cửa sổ này"):
                     assert phrase in tip, phrase
         finally:
             win.close()

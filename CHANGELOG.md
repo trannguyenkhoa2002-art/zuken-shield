@@ -5,7 +5,15 @@ and is not reproduced here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] — internal package version `3.0.0a12`
+## [Unreleased] — internal package version `3.0.0a13`
+
+### Changed in 3.0.0a13
+
+- Every page opens inside the Command Center, in its colours, instead of in a second
+  window. Search, Filters and Forensics in the left rail now lead to the evidence
+  search and the Security Center. `shield --classic` still opens the old window.
+- The upgrade compacts the database after its verified copy and turns on incremental
+  vacuum, so space freed by deletions returns to the disk from now on.
 
 ### Changed in 3.0.0a12
 

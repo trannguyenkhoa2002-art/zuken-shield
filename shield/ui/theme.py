@@ -304,4 +304,22 @@ HIGH_CONTRAST_QSS = _recolor(QSS, {
     "#20303d": "#202020", "#667788": "#dddddd",
 }) + "\nQWidget { font-size: 15px; } QPushButton:focus, QLineEdit:focus, QComboBox:focus { border: 3px solid #ffff00; }"
 
+# The same pages inside the Command Center: the colours of its approved design
+# (shield/ui/reference/tokens.py). Warning and critical keep their one meaning.
+COMMAND_CENTER_QSS = _recolor(QSS, {
+    BG: "#010b16", BG_ALT: "#03111d", BG_ELEVATED: "#061826", BORDER: "#16384d",
+    TEXT: "#e3edf5", TEXT_DIM: "#8a9fb2", ACCENT: "#22d8c6", "#20303d": "#0b2533",
+    "#667788": "#5b7083", "#202d39": "#0e2738", "border-radius: 3px": "border-radius: 6px",
+    'Inter, "Noto Sans"': '"Noto Sans"',
+}) + """
+QTableWidget, QListWidget, QTreeWidget, QPlainTextEdit, QTextEdit, QGroupBox { border-radius: 7px; }
+QHeaderView::section { color: #9cc6e4; background: #061826; }
+QFrame#appHeader { background: #03111d; border: 1px solid #0e2738; border-radius: 7px; }
+QLabel#breadcrumb, QLabel#pageTitle, QLabel#pageDescription { background: transparent; }
+QTabBar#primaryNavBar::tab { background: #010b16; padding: 9px 18px; min-width: 120px; border-bottom-width: 2px; }
+QTabBar#sectionNavBar::tab { background: #010b16; padding: 8px 14px; min-width: 80px; border-bottom-width: 2px; }
+QTabBar#primaryNavBar::tab:selected, QTabBar#sectionNavBar::tab:selected { background: #0b2533; border-bottom-width: 2px; }
+"""
+COMMAND_CENTER_STYLES = {"dark": COMMAND_CENTER_QSS, "light": LIGHT_QSS, "contrast": HIGH_CONTRAST_QSS}
+
 STYLES = {"dark": QSS, "light": LIGHT_QSS, "contrast": HIGH_CONTRAST_QSS}

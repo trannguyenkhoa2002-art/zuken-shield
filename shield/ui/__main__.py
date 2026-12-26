@@ -6447,6 +6447,7 @@ class MainWindow(QMainWindow):
         # Dòng ghi công giữ nguyên ở mọi ngôn ngữ (tests/test_ui_wiring.py).
         brand = ElidedLabel(f"ZUKEN SHIELD  ver {__display_version__}  •  Created by {__creator__}")
         brand.setObjectName("appBrand")
+        self.brand_label = brand
         header_layout.addWidget(brand)
         header_layout.addSpacing(22)
         page_column = QVBoxLayout()
@@ -6500,6 +6501,28 @@ class MainWindow(QMainWindow):
         self.client.message_received.connect(self.on_message)
         self.client.connection_status.connect(self.on_connection_status)
         self.client.start()
+
+    def embed(self, host: QWidget, styles: dict[str, str]) -> None:
+        """Show these pages INSIDE the Command Center instead of a second window.
+
+        Same widgets, client and store. Hidden here is only what the Command
+        Center already shows: the brand and the agent connection badge."""
+        self._styles = styles
+        self.setParent(host)
+        self.setMinimumSize(0, 0)
+        self.brand_label.hide()
+        self.connection_badge.hide()
+        self.status.setSizeGripEnabled(False)
+        self.setStyleSheet(styles["dark"])
+
+    def current_page(self) -> QWidget | None:
+        """The page widget shown now (for the Command Center's left rail)."""
+        section = self.tabs.currentIndex()
+        if not 0 <= section < len(self._sections):
+            return None
+        page = self._section_tabs[section].currentIndex()
+        pages = self._sections[section][2]
+        return pages[page][0] if 0 <= page < len(pages) else None
 
     def _retranslate_tab_bar(self) -> None:
         for section_index, (section_key, _description_key, pages) in enumerate(self._sections):
@@ -6602,6 +6625,10 @@ class MainWindow(QMainWindow):
         self.status.showMessage(t("status.connected") if self._connected else t("status.disconnected"))
 
     def _on_appearance_changed(self, mode: str) -> None:
+        styles = getattr(self, "_styles", None)
+        if styles is not None:              # embedded: the surrounding design keeps its own look
+            self.setStyleSheet(styles.get(mode, styles["dark"]))
+            return
         app = QApplication.instance()
         if isinstance(app, QApplication):
             app.setStyleSheet(theme.STYLES.get(mode, theme.QSS))
