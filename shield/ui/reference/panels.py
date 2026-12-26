@@ -560,6 +560,13 @@ class StatCard(Panel):
         p.fillRect(QRectF(x0 - 30, base - 30, right - x0 + 30, 30), glow)
 
 
+    def _value_size(self) -> int:
+        """28 px, smaller only when a long number would be cut off: a clipped number is a wrong one."""
+        size = 28
+        while size > 12 and QFontMetrics(font(size, 600)).horizontalAdvance(self._measured) > self.width() - 83:
+            size -= 1
+        return size
+
     def _paint_unavailable(self, p: QPainter) -> None:
         st, col = self.stat, COLOR[self.stat.accent]
         tile = QRectF(20, 23, 36, 36)
@@ -573,7 +580,8 @@ class StatCard(Panel):
         measured = self._measured != "—"
         value_colour = "#ff8a6a" if st.accent == "red" else "#f2f7fb"
         p.setPen(QColor(value_colour if measured else tk.TEXT_FAINT))
-        p.setFont(font(28, 600))
+        size = self._value_size() if measured else 28
+        p.setFont(font(size, 600))
         width = QFontMetrics(p.font()).horizontalAdvance(self._measured) if measured else 28
         p.drawText(QRectF(75, 35, width + 32, 40), Qt.AlignmentFlag.AlignVCenter, self._measured)
         p.setPen(QColor(tk.TEXT_DIM))

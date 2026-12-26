@@ -5,12 +5,14 @@ import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
 from PySide6.QtCore import QObject, Signal  # noqa: E402
+from PySide6.QtGui import QFontMetrics  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from shield.agent.dashboard import bounded_since, summary  # noqa: E402
 from shield.agent.store import Store  # noqa: E402
 from shield.common.models import Alert, Event  # noqa: E402
 from shield.ui.reference.live import NAV_DESTINATIONS, search_field  # noqa: E402
+from shield.ui.reference.panels import font  # noqa: E402
 from shield.ui.reference.summary import DashboardSummary  # noqa: E402
 from shield.ui.reference.window import ReferenceWindow  # noqa: E402
 
@@ -159,3 +161,17 @@ def test_header_and_filter_controls_do_not_overlap(live, width):
     assert events.status_label.geometry().right() < events.tabs.geometry().left()
     assert events.title.isHidden() or events.title.geometry().left() + 135 < events.status_label.geometry().left()
     assert events.title.isHidden() == (width == 1280)
+
+
+def test_a_long_number_is_never_cut_off(live):
+    window, client, _nav = live
+    window.resize(1280, 800)
+    window.show()
+    QApplication.processEvents()
+    client.connection_status.emit(True)
+    client.reply(**{**COUNTS, "events": 123456789})
+    card = window.cards[0]
+    width = QFontMetrics(font(card._value_size(), 600)).horizontalAdvance(card._measured)
+    assert 75 + width < card.width()
+    client.reply(**{**COUNTS, "events": 12})
+    assert card._value_size() == 28
