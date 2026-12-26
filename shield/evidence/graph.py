@@ -437,7 +437,62 @@ class EvidenceGraph:
                 "edges_retained": int(retained_edges or 0),
                 "protected_ids": protected, "endpoint_ids": endpoints}
 
-    def _prune_orphan_entities(self, after: str, limit: int) -> tuple[int, str]:
+    def prune_expired(self, limit: int, after: tuple[float, int] = (0.0, 0)) -> dict:
+        """One step over the edges last seen before the oldest stored event, oldest first.
+
+        Events are deleted oldest first and an edge keeps its NEWEST references, so these
+        are the edges that deletion just orphaned. They lie together in the table and in
+        its indexes. The round trip in `prune` went by primary key, a hash, and dirtied
+        random pages: 2-3 GB written per pass on the workstation to free about 23 MB.
+
+        Every reference is still checked: an old edge whose evidence exists (an event kept
+        for an incident, an alert) stays. `next` continues behind it; None = nothing left."""
+        row = self.conn.execute(
+            "SELECT e.ts FROM events e WHERE NOT EXISTS (SELECT 1 FROM incident_refs r "
+            "WHERE r.ref_kind = 'evidence' AND r.ref_id = e.event_id) ORDER BY e.ts LIMIT 1").fetchone()
+        rows = [] if row is None else self.conn.execute(
+            "SELECT last_seen,rowid,edge_id,evidence_refs,src_id,dst_id FROM graph_edges "
+            "WHERE last_seen < ? AND (last_seen, rowid) > (?, ?) ORDER BY last_seen, rowid LIMIT ?",
+            (row[0], *after, int(limit))).fetchall()
+        removed = 0
+        touched: set[str] = set()
+        for _seen, _row, edge_id, refs, src_id, dst_id in rows:
+            if self._drop_or_trim(edge_id, refs):
+                removed += 1
+                touched.update((src_id, dst_id))
+        return {"edges_scanned": len(rows), "edges_removed": removed,
+                "entities_removed": self._drop_if_isolated(touched),
+                "next": (rows[-1][0], rows[-1][1]) if len(rows) >= limit else None}
+
+    def _drop_or_trim(self, edge_id: str, refs: str) -> bool:
+        """Delete an edge without any existing evidence (True), or drop its dead references."""
+        try:
+            items = json.loads(refs)
+        except ValueError:
+            items = []
+        remaining = [ref for ref in items if self._resolves(ref)]
+        if not remaining:
+            self.conn.execute("DELETE FROM graph_edges WHERE edge_id=?", (edge_id,))
+            return True
+        if len(remaining) != len(items):
+            self.conn.execute("UPDATE graph_edges SET evidence_refs=? WHERE edge_id=?",
+                              (json.dumps(remaining), edge_id))
+        return False
+
+    def _drop_if_isolated(self, entity_ids) -> int:
+        """Delete those of these nodes that no edge touches any more."""
+        ids = list(entity_ids)
+        removed = 0
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            removed += int(self.conn.execute(
+                f"DELETE FROM graph_entities WHERE entity_id IN ({','.join('?' * len(chunk))}) "
+                "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.src_id = graph_entities.entity_id) "
+                "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.dst_id = graph_entities.entity_id) "
+                + _NOT_INCIDENT_ASSET, chunk).rowcount or 0)
+        return removed
+
+    def _prune_orphan_entities(self, after: str, limit: int) -> tuple[int, int, str]:
         """Xoá thực thể không còn cạnh, trong một cửa sổ `limit` thực thể có con trỏ.
 
         Thay cho câu anti-join `NOT IN (SELECT src_id ... UNION SELECT dst_id ...)`
@@ -447,27 +502,20 @@ class EvidenceGraph:
         kéo dài hơn nhiều — agent bị watchdog kill lúc 17:32 ngày 30/09/2026.
 
         Ở đây mỗi thực thể chỉ tốn hai lần tra index (`idx_graph_edges_src/dst`).
-        Trả về (số đã xoá, con trỏ tiếp theo; rỗng khi đã hết bảng).
+        Trả về (số đã xoá, số đã xét, con trỏ tiếp theo; rỗng khi đã hết bảng).
         """
-        ids = [row[0] for row in self.conn.execute(
-            "SELECT entity_id FROM graph_entities WHERE entity_id > ? ORDER BY entity_id LIMIT ?",
-            (str(after), int(limit))).fetchall()]
-        if not ids:
-            return 0, ""
-        removed = 0
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
-            marks = ",".join("?" * len(chunk))
-            removed += int(self.conn.execute(
-                f"DELETE FROM graph_entities WHERE entity_id IN ({marks}) "
-                "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.src_id = graph_entities.entity_id) "
-                "AND NOT EXISTS (SELECT 1 FROM graph_edges e WHERE e.dst_id = graph_entities.entity_id) "
-                + _NOT_INCIDENT_ASSET,
-                chunk).rowcount or 0)
-        return removed, (ids[-1] if len(ids) >= limit else "")
+        # In storage order (rowid), not by the hashed id: deletions stay on few pages. A
+        # cursor of an older release (a hash) starts the round trip again.
+        rows = self.conn.execute(
+            "SELECT rowid, entity_id FROM graph_entities WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            (_rowid(after), int(limit))).fetchall()
+        if not rows:
+            return 0, 0, ""
+        removed = self._drop_if_isolated(row[1] for row in rows)
+        return removed, len(rows), (str(rows[-1][0]) if len(rows) >= limit else "")
 
     def prune(self, older_than_ts: float = 0.0, *, max_edges: int = 0,
-              after: str = "", entity_after: str = "") -> dict:
+              after: str = "", entity_after: str = "", scan_entities: bool = True) -> dict:
         """Gỡ mọi cạnh không còn bằng chứng, rồi gỡ node treo.
 
         Gọi SAU khi `Store.maintain()` đã cắt bảng `events` theo hạn lưu trữ.
@@ -496,16 +544,12 @@ class EvidenceGraph:
         # `max_edges=0` giữ nguyên hành vi cũ (quét hết) cho chỗ gọi nào thật
         # sự cần một lượt đầy đủ.
         #
-        # Thứ tự theo `edge_id` (khoá chính) nên con trỏ là ĐỊNH SẴN: lượt sau
+        # Thứ tự theo `rowid` (thứ tự lưu trên đĩa) nên con trỏ là ĐỊNH SẴN: lượt sau
         # tiếp đúng chỗ lượt trước dừng, không bỏ sót và không lặp lại. Bỏ dở
         # giữa chừng không làm hỏng gì — một cạnh chưa được xét chỉ đơn giản là
         # chưa tới lượt, y như trước khi lượt dọn này bắt đầu.
-        sql = "SELECT edge_id,evidence_refs FROM graph_edges"
-        params: tuple = ()
-        if after:
-            sql += " WHERE edge_id > ?"
-            params = (str(after),)
-        sql += " ORDER BY edge_id"
+        sql = "SELECT rowid,edge_id,evidence_refs,src_id,dst_id FROM graph_edges WHERE rowid > ? ORDER BY rowid"
+        params: tuple = (_rowid(after),)
         if max_edges > 0:
             sql += " LIMIT ?"
             params = params + (int(max_edges),)
@@ -513,20 +557,13 @@ class EvidenceGraph:
         removed_edges = 0
         scanned = 0
         cursor = after
-        for edge_id, refs in self.conn.execute(sql, params).fetchall():
+        touched: set[str] = set()
+        for rowid, edge_id, refs, src_id, dst_id in self.conn.execute(sql, params).fetchall():
             scanned += 1
-            cursor = edge_id
-            try:
-                items = json.loads(refs)
-            except ValueError:
-                items = []
-            remaining = [ref for ref in items if self._resolves(ref)]
-            if not remaining:
-                self.conn.execute("DELETE FROM graph_edges WHERE edge_id=?", (edge_id,))
+            cursor = str(rowid)
+            if self._drop_or_trim(edge_id, refs):
                 removed_edges += 1
-            elif len(remaining) != len(items):
-                self.conn.execute("UPDATE graph_edges SET evidence_refs=? WHERE edge_id=?",
-                                  (json.dumps(remaining), edge_id))
+                touched.update((src_id, dst_id))
 
         # Hết bảng khi lô này ngắn hơn trần: lượt sau quay lại từ đầu.
         complete = max_edges <= 0 or scanned < max_edges
@@ -536,14 +573,17 @@ class EvidenceGraph:
         # Chỉ chạy khi lô này thực sự gỡ cạnh: phép anti-join mất 1,1 giây trên
         # database production, và chạy nó khi không có gì đổi là trả một giây
         # đó ra để nhận về con số 0.
-        removed_entities = 0
+        removed_entities = scanned_entities = orphans = 0
         entity_cursor = ""
         if max_edges > 0:
             # Chế độ có trần (bảo trì nền): chỉ xét một cửa sổ thực thể, LUÔN
             # chạy — cũng dọn được phần mồ côi tồn từ trước, không chỉ những gì
             # lát này vừa làm mồ côi.
-            removed_entities, entity_cursor = self._prune_orphan_entities(
-                entity_after, GRAPH_ORPHAN_ENTITY_SCAN)
+            removed_entities = self._drop_if_isolated(touched)
+            if scan_entities:
+                orphans, scanned_entities, entity_cursor = self._prune_orphan_entities(
+                    entity_after, min(GRAPH_ORPHAN_ENTITY_SCAN, max_edges))
+                removed_entities += orphans
         elif removed_edges or removed_evidence:
             removed_entities = self.conn.execute(
                 "DELETE FROM graph_entities WHERE entity_id NOT IN "
@@ -552,8 +592,14 @@ class EvidenceGraph:
             ).rowcount
         return {"evidence_removed": removed_evidence, "edges_removed": removed_edges,
                 "entities_removed": removed_entities, "edges_scanned": scanned,
+                "entities_scanned": scanned_entities, "orphan_entities_removed": orphans,
                 "next_cursor": "" if complete else cursor, "complete": complete,
                 "next_entity_cursor": entity_cursor}
+
+
+def _rowid(cursor: str) -> int:
+    """A prune cursor; that of an older release (a hash) starts the round trip again."""
+    return int(cursor) if cursor.isdigit() and len(cursor) <= 18 else 0
 
 
 def _entity_row(row) -> dict:

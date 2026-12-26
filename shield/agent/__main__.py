@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import dataclasses
 import ipaddress
 import json
@@ -646,6 +647,34 @@ async def live_evidence_loop(feed: LiveEvidenceFeed, ipc: IpcServer) -> None:
         feed.sent += 1
 
 
+# Events stored together. The wait is the most a detection can be late; it is spent only
+# while fewer than EVENT_BATCH_MAX events have arrived.
+EVENT_BATCH_MAX = 50
+EVENT_BATCH_WAIT_S = 0.5
+
+
+async def next_event_batch(q: asyncio.Queue, store: Store | None = None) -> list[Event]:
+    """At least one event, then what arrives within EVENT_BATCH_WAIT_S. An event already
+    taken from the queue is stored even if the agent stops during the wait."""
+    batch = [await q.get()]
+    deadline = time.monotonic() + EVENT_BATCH_WAIT_S
+    try:
+        while len(batch) < EVENT_BATCH_MAX:
+            if q.empty():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.sleep(min(left, 0.05))
+                continue
+            batch.append(q.get_nowait())
+    except asyncio.CancelledError:
+        if store is not None:
+            for ev in batch:
+                _best_effort("event_batch_at_stop", store.ingest_event, ev)
+        raise
+    return batch
+
+
 async def run_event_consumer(
     event_bus: Bus, alert_bus: Bus, store: Store, detectors: list, ipc: IpcServer,
     live: LiveStats | None = None, exporter_box: dict | None = None,
@@ -670,8 +699,24 @@ async def run_event_consumer(
     # given to the detectors, and the loop backs off instead of spinning.
     governor = governor if governor is not None else PersistenceGovernor()
     backoff = 0.0
+    pending: collections.deque[Event] = collections.deque()
+    stored: set[int] = set()                 # id() of events of this batch already committed
+    skipped: set[int] = set()                # and of those the governor refused (counted once)
     while True:
-        ev: Event = await q.get()
+        if not pending:
+            batch = await next_event_batch(q, store)
+            pending.extend(batch)
+            stored, skipped = set(), set()
+            wanted = [ev for ev in batch if governor.should_persist(ev.source, ev.kind)] if len(batch) > 1 else batch
+            if len(wanted) < len(batch):
+                skipped = {id(ev) for ev in batch} - {id(ev) for ev in wanted}
+            if len(wanted) > 1 and hasattr(store, "ingest_events"):
+                try:
+                    await asyncio.to_thread(store.ingest_events, wanted)
+                    stored = {id(ev) for ev in wanted}
+                except Exception as exc:  # noqa: BLE001 — nothing was stored: one by one below, with full accounting
+                    logger.info(event("event_batch_split", events=len(wanted), reason=repr(exc)[:200]))
+        ev: Event = pending.popleft()
         # Event + graph trong MỘT commit (Store.ingest_event): đo trên bản sao
         # DB thật, mỗi event từng tốn ~2,4 commit. Event luôn được lưu; lỗi
         # graph được ném lại sau commit dưới dạng GraphIngestError.
@@ -685,7 +730,10 @@ async def run_event_consumer(
         # tắc với AI ở Phase 2, và nó áp dụng ngay từ bây giờ.
         persisted_ok = False
         try:
-            if governor.should_persist(ev.source, ev.kind):
+            if id(ev) in stored:
+                persisted_ok = True
+                graph_failures = 0
+            elif id(ev) not in skipped and governor.should_persist(ev.source, ev.kind):
                 await asyncio.to_thread(store.ingest_event, ev)
                 persisted_ok = True
                 graph_failures = 0
@@ -837,6 +885,11 @@ MAINTENANCE_BUSY_INTERVAL_S = 60
 BACKUP_RETRY_INTERVAL_S = MAINTENANCE_INTERVAL_S
 BACKUP_FAILURE_ALERT_AFTER = 3
 BACKUP_IDLE_MAX_EVENTS_PER_S = 5.0
+# An idle minute is preferred, not required for ever: on a workstation whose other programs
+# alone make more than 5 events/s no daily backup would ever run. After this long the
+# backup runs anyway, with its other limits (WAL level, deadline, WAL ceiling, free space).
+BACKUP_IDLE_PATIENCE_S = 6 * 3600
+BACKUP_WAITING_KEY = "backup_waiting_for_idle_since"
 # Task 082-C alert families, built under the Task 081 storage prefix: SHIELD_STORAGE_* is
 # unsuppressible (UNSUPPRESSIBLE_RULE_PREFIXES) and declared intentional for reports by
 # prefix (`scenarios.INTENTIONAL_UNKNOWN_PREFIXES`), like SHIELD_STORAGE_{WAL|DISK}_{LEVEL}.
@@ -1217,6 +1270,19 @@ def backup_idle_state(live: LiveStats | None,
     return idle, detail
 
 
+def backup_waited_enough(store: Store) -> bool:
+    """True once a due backup has waited BACKUP_IDLE_PATIENCE_S for an idle minute."""
+    try:
+        since = float(store.get_baseline(BACKUP_WAITING_KEY) or 0)
+    except ValueError:
+        since = 0.0
+    current = time.time()
+    if not 0 < since <= current:             # first postponement, or the clock went back
+        store.set_baseline(BACKUP_WAITING_KEY, str(current))
+        return False
+    return current - since >= BACKUP_IDLE_PATIENCE_S
+
+
 async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor | None = None,
                            live: LiveStats | None = None) -> None:
     """Retention, integrity, and daily backup without pruning forensic evidence."""
@@ -1305,6 +1371,8 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
             last_attempt = float(store.get_baseline("database_last_backup_attempt") or 0)
             backup_due = (time.time() - last_backup >= 86400
                           and time.time() - last_attempt >= BACKUP_RETRY_INTERVAL_S)
+            if not backup_due and store.get_baseline(BACKUP_WAITING_KEY):
+                store.set_baseline(BACKUP_WAITING_KEY, "")      # a backup was made meanwhile
             if live is not None and (idle_observer is None or idle_observer.live is not live):
                 idle_observer = BackupIdleObserver(live)
             idle, idle_detail = backup_idle_state(live, idle_observer)
@@ -1312,7 +1380,7 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                 steps["backup_deferred"] = 0.0
                 store.set_system_health("last_backup", last_backup, "unix_ts", "degraded",
                                         f"daily backup postponed: WAL level {wal_level_text}")
-            elif automatic_backup and backup_due and not idle:
+            elif automatic_backup and backup_due and not idle and not backup_waited_enough(store):
                 # Task 082-C-R1 (P-11): due and low WAL, but not idle (or unknown): postponed;
                 # no attempt is recorded, so the next eligible pass tries again.
                 steps["backup_deferred"] = 0.0
@@ -1320,6 +1388,9 @@ async def maintenance_loop(store: Store, alert_bus: Bus, monitor: StorageMonitor
                                         f"daily backup postponed: {idle_detail}")
             elif automatic_backup and backup_due:
                 step_started = time.monotonic()
+                if not idle:
+                    logger.info(event("backup_not_idle", reason="no idle minute found in time", detail=idle_detail))
+                store.set_baseline(BACKUP_WAITING_KEY, "")
                 store.set_baseline("database_last_backup_attempt", str(time.time()))
                 outcome = await run_backup(store, "daily")
                 steps["backup"] = time.monotonic() - step_started

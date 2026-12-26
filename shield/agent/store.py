@@ -88,6 +88,12 @@ RETENTION_DELETE_CHUNK = 5_000
 GRAPH_PRUNE_MAX_EDGES = 20_000
 # Tỷ lệ cạnh mồ côi trong một lát dọn để size cap dọn graph THAY cho cắt event.
 GRAPH_FIRST_ORPHAN_RATIO = 0.5
+# The same decision for nodes without any edge: they hold no evidence at all, so events
+# are not trimmed while a quarter of the scanned nodes is such garbage. (27/12/2026: 40 %
+# of 3.9 million nodes, while 350,000 events were deleted to make room.)
+GRAPH_FIRST_ORPHAN_ENTITY_RATIO = 0.25
+# One prune transaction. The whole slice in one held the connection lock for 14 s.
+GRAPH_PRUNE_STEP = 2_000
 # Con trỏ dọn graph, lưu trong `baseline` để một lần khởi động lại không làm
 # lượt quét quay về đầu bảng mãi mãi.
 GRAPH_PRUNE_CURSOR_KEY = "graph_prune_cursor"
@@ -2802,6 +2808,27 @@ class Store:
             raise GraphIngestError(str(graph_error)) from graph_error
         return written
 
+    def ingest_events(self, events: list[Event]) -> None:
+        """Many events and their graph in ONE commit: all of them, or none (raises).
+
+        Every commit writes each touched B-tree page to the WAL again. Measured on the
+        workstation (27/12/2026): 94 KB written per event of about 1 KB, ~96 GB a day.
+        On any error the caller stores the events one by one with `ingest_event`,
+        which knows which event failed and keeps an event whose graph is refused."""
+        from shield.evidence.resolver import resolve
+
+        with self.conn:
+            if self.conn.in_transaction:         # see ingest_event
+                self.conn.commit()
+            graph = EvidenceGraph(self.conn)
+            for ev in events:
+                self._insert_event_row(ev)
+                entities, edges = resolve(ev)
+                if entities or edges:
+                    graph.ingest(entities, edges)
+        for source, ts in {ev.source: ev.ts for ev in events}.items():
+            self.touch_collector_event(source, ts)
+
     # --- cấu hình xuất log (do người dùng chọn trong Cài đặt) ---
 
     LOG_EXPORT_KEY = "log_export_config"
@@ -4034,12 +4061,39 @@ class Store:
         """
         after = self.get_baseline(GRAPH_PRUNE_CURSOR_KEY) or ""
         entity_after = self.get_baseline(GRAPH_ENTITY_CURSOR_KEY) or ""
-        with self.conn:
-            result = EvidenceGraph(self.conn).prune(
-                older_than_ts, max_edges=max_edges, after=after, entity_after=entity_after)
-        self.set_baseline(GRAPH_PRUNE_CURSOR_KEY, result.get("next_cursor", ""))
-        self.set_baseline(GRAPH_ENTITY_CURSOR_KEY, result.get("next_entity_cursor", ""))
-        return result
+        total = {"evidence_removed": 0, "edges_removed": 0, "entities_removed": 0,
+                 "edges_scanned": 0, "entities_scanned": 0, "orphan_entities_removed": 0, "complete": False}
+        nodes_done = False
+        # First the edges that deleting events has just orphaned, with at most half of the
+        # budget: old edges that stay (incident evidence) can never use up the whole slice.
+        expired: tuple[float, int] | None = (0.0, 0)
+        while expired is not None and total["edges_scanned"] < max_edges // 2:
+            with self.conn:
+                step = EvidenceGraph(self.conn).prune_expired(
+                    min(GRAPH_PRUNE_STEP, max_edges // 2 - total["edges_scanned"]), expired)
+            for key in ("edges_removed", "entities_removed", "edges_scanned"):
+                total[key] += step[key]
+            expired = step["next"]
+        # Short transactions: the connection lock is free between them, and stopping
+        # after any of them leaves a consistent graph and a valid cursor.
+        while total["edges_scanned"] < max_edges and not total["complete"]:
+            with self.conn:
+                step = EvidenceGraph(self.conn).prune(
+                    older_than_ts, max_edges=min(GRAPH_PRUNE_STEP, max_edges - total["edges_scanned"]),
+                    after=after, entity_after=entity_after, scan_entities=not nodes_done)
+            for key in ("evidence_removed", "edges_removed", "entities_removed", "edges_scanned",
+                        "entities_scanned", "orphan_entities_removed"):
+                total[key] += step[key]
+            total["complete"] = step["complete"]
+            after = step["next_cursor"]
+            if not nodes_done:
+                entity_after = step["next_entity_cursor"]
+                nodes_done = not entity_after     # end of the table: at most one round per slice
+            older_than_ts = 0.0
+        self.set_baseline(GRAPH_PRUNE_CURSOR_KEY, after)
+        self.set_baseline(GRAPH_ENTITY_CURSOR_KEY, entity_after)
+        total["complete"] = total["complete"] and expired is None
+        return {**total, "next_cursor": after, "next_entity_cursor": entity_after}
 
     def _compact(self, checkpoint: str | None, *, vacuum: bool = False) -> None:
         """Checkpoint WAL và trả trang tự do — TỐI ƯU, không bao giờ làm hỏng lượt bảo trì.
@@ -4319,7 +4373,10 @@ class Store:
             # dùng thật lên 2.515 MiB so với trần 2.048 MiB.
             scanned = int(graph.get("edges_scanned", 0) or 0)
             removed_edges = int(graph.get("edges_removed", 0) or 0)
-            if scanned and removed_edges / scanned >= GRAPH_FIRST_ORPHAN_RATIO:
+            nodes = int(graph.get("entities_scanned", 0) or 0)
+            removed_nodes = int(graph.get("orphan_entities_removed", 0) or 0)
+            if ((scanned and removed_edges / scanned >= GRAPH_FIRST_ORPHAN_RATIO)
+                    or (nodes and removed_nodes / nodes >= GRAPH_FIRST_ORPHAN_ENTITY_RATIO)):
                 self._compact("TRUNCATE")
                 break
             deleted = 0
@@ -4386,7 +4443,9 @@ class Store:
             removed += deleted
             # Graph slices that referenced the deleted events are pruned BEFORE any
             # stop decision: stopping must never leave orphaned evidence edges behind.
-            self._prune_graph_slice()
+            again = self._prune_graph_slice()
+            for key in ("edges_removed", "entities_removed", "edges_scanned"):
+                self._size_cap_graph_pruned[key] = graph.get(key, 0) + again.get(key, 0)
             self._compact("TRUNCATE", vacuum=False)
             if self._size_cap_stalled is not None:
                 break
