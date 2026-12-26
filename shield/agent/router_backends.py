@@ -31,7 +31,10 @@ import asyncio
 import ipaddress
 import json
 import logging
+import os
 import re
+import stat
+from pathlib import Path
 
 logger = logging.getLogger("shield.router_backends")
 
@@ -63,6 +66,43 @@ def _parse_conntrack(text: str, lan_net: ipaddress.IPv4Network | ipaddress.IPv6N
             continue
         hosts.append({"ip": ip, "mac": None, "rx_bytes": rx.get(ip, 0), "tx_bytes": tx.get(ip, 0)})
     return hosts
+
+
+def trusted_script(path: str) -> tuple[str | None, str]:
+    """(đường dẫn thật để chạy, "") hoặc (None, lý do).
+
+    Agent chạy script này bằng quyền root. File hay thư mục cha mà người dùng thường
+    sửa được thì mọi tiến trình của họ có thể thành root mà không cần mật khẩu."""
+    if not os.path.isabs(path):
+        return None, "Đường dẫn script phải là đường dẫn tuyệt đối"
+    try:
+        real = Path(path).resolve(strict=True)
+        info = real.stat()
+        owners = (0, os.geteuid())
+        if not stat.S_ISREG(info.st_mode):
+            return None, f"{real} không phải là file"
+        if info.st_uid not in owners or info.st_mode & 0o022:
+            return None, f"{real} phải thuộc root và chỉ root được ghi (sudo chown root:root, chmod 755)"
+        for parent in real.parents:
+            info = parent.stat()
+            # Sticky (như /tmp): người khác không đổi được tên hay xoá file của root.
+            if info.st_uid not in owners or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+                return None, f"Thư mục {parent} phải thuộc root và chỉ root được ghi; hãy đặt script vào /usr/local/sbin"
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, f"Không kiểm tra được script: {exc}"
+    return str(real), ""
+
+
+def config_problem(config: dict) -> str:
+    """Lý do từ chối một cấu hình, hoặc "". Kiểm cả lúc lưu lẫn trước mỗi lần chạy."""
+    if config.get("type") == "custom_script":
+        return trusted_script(str(config.get("path", "")))[1]
+    if config.get("type") == "ssh_conntrack":
+        for key in ("host", "user", "key_path"):
+            # "-oProxyCommand=..." ở vị trí user là một TUỲ CHỌN của ssh, tức là một lệnh.
+            if str(config.get(key) or "").startswith("-"):
+                return f"Giá trị {key} không hợp lệ"
+    return ""
 
 
 async def ssh_conntrack_poll(
@@ -103,9 +143,12 @@ async def custom_script_poll(path: str) -> tuple[bool, str, list[dict]]:
     """Chạy 1 script tuỳ chỉnh, kỳ vọng JSON list đúng schema ra stdout —
     xem docstring đầu file. Cho phép Shield hỗ trợ BẤT KỲ router nào mà
     không cần biết trước hãng/API của nó."""
+    real, problem = trusted_script(path)
+    if real is None:
+        return False, problem, []
     try:
         proc = await asyncio.create_subprocess_exec(
-            path, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            real, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
     except (FileNotFoundError, PermissionError) as e:
         return False, f"Không chạy được script: {e}", []
@@ -144,6 +187,9 @@ async def poll(config: dict, lan_subnet: str | None) -> tuple[bool, str, list[di
     """Điểm vào duy nhất — agent chỉ gọi hàm này, không biết chi tiết backend.
     Thêm backend mới = thêm 1 nhánh ở đây, không đụng gì tới __main__.py."""
     kind = config.get("type")
+    problem = config_problem(config)
+    if problem:
+        return False, problem, []
     if kind == "ssh_conntrack":
         if not lan_subnet:
             return False, "Chưa xác định được subnet LAN của máy này", []

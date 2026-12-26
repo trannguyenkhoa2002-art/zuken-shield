@@ -2702,13 +2702,25 @@ class Store:
         backups = self.path.parent / "backups"
         if backups.is_dir():
             self._share_directory_with_group(backups)
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(str(self.path) + suffix)
-            if p.exists():
-                try:
-                    os.chmod(p, DATABASE_MODE)
-                except OSError:
-                    pass
+        # Quarantined and salvaged databases are evidence too: earlier releases left
+        # them group-writable, and nothing else would ever tighten them.
+        try:
+            names = [n for n in os.listdir(self.path.parent) if n.startswith(f"{self.path.name}.") and (
+                ".corrupt." in n or ".salvaged" in n or ".failed-integrity" in n)]
+        except OSError:
+            names = []
+        for name in [self.path.name + suffix for suffix in ("", "-wal", "-shm")] + names:
+            try:
+                fd = os.open(self.path.parent / name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.chmod(f"/proc/self/fd/{fd}", DATABASE_MODE)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
 
     def _insert_event_row(self, ev: Event) -> None:
         import json

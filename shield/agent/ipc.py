@@ -50,6 +50,10 @@ RATE_LIMIT_COMMANDS = 60
 RATE_WINDOW_S = 10.0
 # Thông báo desktop chưa ai nhận (shield-notify nối lại mỗi 5 giây, hoặc người
 # dùng chưa đăng nhập): giữ tối đa chừng này, không cũ hơn chừng này. Chỉ trong RAM.
+# Unread bytes after which a client is disconnected.
+MAX_CLIENT_BACKLOG_BYTES = 4 * 1024 * 1024
+# Bounds that backlog for one user (the UI and shield-notify need two connections).
+MAX_CLIENTS_PER_UID = 32
 PENDING_NOTIFICATIONS_MAX = 20
 PENDING_NOTIFICATION_MAX_AGE_S = 3600.0
 
@@ -112,6 +116,7 @@ class IpcServer:
         self.sock_path = sock_path or default_socket_path()
         self._writers: list[asyncio.StreamWriter] = []
         self._clients: dict[str, asyncio.StreamWriter] = {}
+        self._client_uids: dict[str, int] = {}
         self._server: asyncio.AbstractServer | None = None
         self._on_command = on_command
         # Client đã xin nhận thông báo desktop (shield-notify trong phiên
@@ -173,6 +178,10 @@ class IpcServer:
             writer.close()
             await writer.wait_closed()
             return
+        if sum(1 for other in self._client_uids.values() if other == uid) >= MAX_CLIENTS_PER_UID:
+            logger.warning("Từ chối IPC client uid=%s pid=%s: quá nhiều kết nối", uid, pid)
+            writer.close()
+            return
         client_id = uuid.uuid4().hex
         # Start time now, at connect: a later PID reuse cannot inherit an authorization.
         peer = {"client_id": client_id, "pid": pid, "uid": uid, "gid": gid,
@@ -182,6 +191,7 @@ class IpcServer:
         request_order: deque[str] = deque(maxlen=2048)
         self._writers.append(writer)
         self._clients[client_id] = writer
+        self._client_uids[client_id] = uid
         logger.info("UI client kết nối (tổng %d)", len(self._writers))
         try:
             while True:
@@ -231,6 +241,7 @@ class IpcServer:
             if writer in self._writers:
                 self._writers.remove(writer)
             self._clients.pop(client_id, None)
+            self._client_uids.pop(client_id, None)
             self._notification_clients.discard(client_id)
             logger.info("UI client ngắt kết nối (còn %d)", len(self._writers))
 
@@ -239,12 +250,29 @@ class IpcServer:
         if writer is None:
             return False
         payload = (json.dumps({"type": msg_type, "data": data}) + "\n").encode("utf-8")
+        return await self._deliver(writer, payload)
+
+    async def _deliver(self, writer: asyncio.StreamWriter, payload: bytes) -> bool:
+        """Write without ever waiting for the reader.
+
+        The alert and event consumers call this. Awaiting `drain()` here let one
+        connected client that never reads stop detection and storage for as long as
+        it stayed connected. A client that falls behind is disconnected instead; the
+        UI and shield-notify reconnect by themselves."""
+        transport = writer.transport
+        if transport.is_closing():
+            return False
+        # Judged on the backlog BEFORE this message: one large answer is not a backlog.
+        if transport.get_write_buffer_size() > MAX_CLIENT_BACKLOG_BYTES:
+            logger.warning(event("ipc_client_too_slow", backlog_bytes=transport.get_write_buffer_size()))
+            transport.abort()
+            return False
         try:
             writer.write(payload)
-            await writer.drain()
-            return True
-        except ConnectionError:
+        except (ConnectionError, RuntimeError):
             return False
+        await asyncio.sleep(0)      # let the loop write, and other tasks run
+        return True
 
     async def send_desktop_notification(self, payload: dict) -> int:
         """Gửi thông báo tới mọi `shield-notify` đã đăng ký; trả về số phiên nhận.
@@ -293,11 +321,8 @@ class IpcServer:
     async def broadcast(self, msg_type: str, data: dict) -> None:
         payload = (json.dumps({"type": msg_type, "data": data}) + "\n").encode("utf-8")
         dead: list[asyncio.StreamWriter] = []
-        for w in self._writers:
-            try:
-                w.write(payload)
-                await w.drain()
-            except ConnectionError:
+        for w in list(self._writers):
+            if not await self._deliver(w, payload):
                 dead.append(w)
         for w in dead:
             if w in self._writers:

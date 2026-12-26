@@ -55,7 +55,7 @@ def recognised(name: str) -> bool:
 def read_record(backups: Path) -> dict | None:
     """The verification record, None when absent. Untrusted or malformed refuses."""
     try:
-        fd = os.open(backups / MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(backups / MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -122,6 +122,10 @@ def check(db: Path) -> list[str]:
     problems: list[str] = []
     if db.is_symlink() or not db.is_file():
         return [f"{db} is not a regular file"]
+    info = os.lstat(db)
+    if info.st_uid not in (0, os.geteuid()) or info.st_nlink != 1:
+        problems.append(f"{db} must belong to root and have a single name (owner uid {info.st_uid}, "
+                        f"links {info.st_nlink}); another user could keep write access to it")
     if os.path.lexists(f"{db}.recovery-pending.json"):
         problems.append("a database recovery is pending; let the installed agent finish it first")
     try:
@@ -296,6 +300,9 @@ def main(argv: list[str] | None = None) -> int:
             space = space_problem(args.db)
             if space:                                # refuse before moving anything
                 raise Refused(space)
+            # Earlier releases let group shield write here: close it before trusting names in it.
+            if stat.S_ISDIR(os.lstat(args.db.parent).st_mode):
+                os.chmod(args.db.parent, 0o750)
             moved = prepare(args.db)
             print(f"earlier backups preserved in {moved}" if moved else "no unregistered backups")
         else:

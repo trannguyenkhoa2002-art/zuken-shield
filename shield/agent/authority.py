@@ -43,11 +43,13 @@ RESPOND_COMMANDS = frozenset({
 DISABLE_COMMANDS = frozenset({
     "pause_monitoring", "shutdown_agent", "suppression_add",
     "set_response_kill_switch", "set_ai_kill_switch",
+    # Names a program the agent then runs as root every 30 seconds.
+    "set_router_backend",
 })
 # Silences or redirects protection, changes what is trusted, or reveals secrets.
 CONFIGURE_COMMANDS = frozenset({
     "baseline_reset", "reset_scan_session", "set_gateway_baseline", "set_dns_baseline", "trust_device", "set_backup_policy",
-    "set_log_export", "set_router_backend", "add_authorized_range", "fleet_enroll",
+    "set_log_export", "add_authorized_range", "fleet_enroll",
     "list_wifi_passwords", "incident_set_state", "gray_zone_decide", "case_state",
     "set_scan_schedule", "merge_devices", "split_device", "set_ai_explanation",
     "backup_now",       # rotates earlier manual backups away
@@ -69,6 +71,35 @@ OPEN_COMMANDS = frozenset({
 })
 
 
+# The message fields each guarded command really uses: the dialog shows these and
+# nothing else, so an extra field cannot present a false target. The test
+# `test_the_dialog_table_matches_the_dispatcher` keeps it in step.
+DIALOG_FIELDS: dict[str, tuple[str, ...]] = {
+    "block_ip": ("ip",), "unblock_ip": ("ip",), "block_mac": ("mac",), "unblock_mac": ("mac",),
+    "pin_gateway_arp": (), "response_execute": ("action", "params"), "response_preview": ("action", "params"),
+    "response_approve": ("job_id",), "response_deny": ("job_id",), "response_rollback": ("job_id",),
+    "renew_isolation": ("target", "ttl_s"), "set_evasion": ("enabled", "interval_s"),
+    "set_tarpit": ("enabled", "ports"), "watch_device": ("ip", "mac"), "unwatch_device": ("ip",),
+    "pause_monitoring": ("scope", "duration_s"), "shutdown_agent": (),
+    "suppression_add": ("rule_pattern", "subject_pattern", "hours"),
+    "set_response_kill_switch": ("enabled",), "set_ai_kill_switch": ("enabled",),
+    "set_router_backend": ("backend_type", "path", "host", "user", "port", "key_path"),
+    "baseline_reset": (), "reset_scan_session": ("older_than_days",),
+    "set_gateway_baseline": ("gw_ip", "gw_mac"), "set_dns_baseline": (), "trust_device": ("mac",),
+    "set_backup_policy": ("enabled",),
+    "set_log_export": ("enabled", "directory", "max_mb", "include_events", "include_alerts"),
+    "add_authorized_range": ("cidr",), "fleet_enroll": ("display_name", "role"), "list_wifi_passwords": (),
+    "incident_set_state": ("incident_id", "state"), "gray_zone_decide": ("entry_id", "decision"),
+    "case_state": ("case_id", "state"), "set_scan_schedule": ("enabled", "days", "time"),
+    "merge_devices": ("primary_id", "secondary_id"), "split_device": ("device_id", "mac"),
+    "set_ai_explanation": ("enabled",), "backup_now": (), "snapshot_state": (),
+}
+# Open commands that change something: recorded with the kernel identity as well.
+AUDITED_OPEN_COMMANDS = frozenset({
+    "remove_authorized_range", "resume_monitoring", "untrust_device", "update_device_metadata",
+})
+
+
 def required_action(cmd: object) -> str | None:
     if cmd in RESPOND_COMMANDS:
         return ACTION_RESPOND
@@ -82,16 +113,30 @@ def required_action(cmd: object) -> str | None:
 def request_details(cmd: str, msg: dict, pid: int) -> dict[str, str]:
     """What the authentication dialog says. The target comes from the message: plain
     characters only, so it cannot imitate other text of the dialog."""
-    target = next((str(msg[key]) for key in
-                   ("ip", "mac", "target", "subject", "scope", "incident_id", "rule_id", "job_id") if msg.get(key)), "-")
+    def clean(text: str, limit: int = 64) -> str:
+        text = "".join(c if c.isascii() and (c.isalnum() or c in ".:/_-*") else "_" for c in text)
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+
+    def shown(value: object) -> str:
+        if isinstance(value, dict):
+            return "+".join(f"{clean(str(k), 24)}:{shown(v)}" for k, v in list(value.items())[:4]) or "none"
+        if isinstance(value, (list, tuple)):
+            return "+".join(shown(v) for v in value[:8]) or "none"
+        return "unspecified" if value is None or value == "" else clean(str(value))
+    fields = DIALOG_FIELDS.get(cmd, ())
+    if cmd not in DIALOG_FIELDS:
+        target = "unknown"
+    elif len(fields) == 1:
+        target = shown(msg.get(fields[0]))
+    else:
+        target = ",".join(f"{key}={shown(msg.get(key))}" for key in fields
+                          if msg.get(key) is not None or cmd != "set_router_backend") or "-"
     try:
         program = os.readlink(f"/proc/{int(pid)}/exe")
     except OSError:
         program = "?"
 
-    def clean(text: str) -> str:
-        return "".join(c if c.isascii() and (c.isalnum() or c in ".:/_-") else "_" for c in text)[:64]
-    return {"command": clean(cmd), "target": clean(target), "program": clean(program), "pid": str(int(pid))}
+    return {"command": clean(cmd), "target": target[:400], "program": clean(program), "pid": str(int(pid))}
 
 
 def process_start_time(pid: int, proc_root: Path = Path("/proc")) -> int | None:
@@ -179,7 +224,8 @@ async def guarded_command(msg: dict, handler: Callable[[dict], Awaitable[None]],
         peer: dict = raw if isinstance(raw, dict) else {}
         decision = await authorizer.authorize(cmd, peer, msg)
         principal = f"uid={peer.get('uid', '?')}:pid={peer.get('pid', '?')}:client={peer.get('client_id', '')}"
-        record = {"cmd": cmd[:64], "principal": principal, "action": action}
+        record = {"cmd": cmd[:64], "principal": principal, "action": action,
+                  "target": request_details(cmd, msg, 0)["target"]}
         if not decision.allowed:
             logger.warning("Từ chối lệnh %s của %s: %s", cmd, principal, decision.detail)
             store.add_audit_log("ipc_command_refused", record, decision.detail)
@@ -189,4 +235,9 @@ async def guarded_command(msg: dict, handler: Callable[[dict], Awaitable[None]],
             return
         # Before the effect: an authorised silencing command is never unrecorded.
         store.add_audit_log("ipc_command_authorized", record, decision.detail)
+    elif cmd in AUDITED_OPEN_COMMANDS:
+        raw = msg.get("_peer")
+        peer = raw if isinstance(raw, dict) else {}
+        store.add_audit_log("ipc_command", {"cmd": cmd, "principal": (
+            f"uid={peer.get('uid', '?')}:pid={peer.get('pid', '?')}:client={peer.get('client_id', '')}")}, "ok")
     await handler(msg)

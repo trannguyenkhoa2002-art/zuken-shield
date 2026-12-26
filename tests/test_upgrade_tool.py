@@ -153,3 +153,13 @@ def test_every_module_the_command_center_imports_is_a_package_dependency():
                 else:
                     package = f"python3-{top}"
                 assert package in depends, f"{path.name} imports {name}"
+
+
+def test_a_database_with_a_second_name_is_refused(tmp_path):
+    db = tmp_path / "shield.db"
+    connection = sqlite3.connect(db)
+    connection.execute("PRAGMA user_version=11")
+    connection.execute("CREATE TABLE t(x)")
+    connection.close()
+    os.link(db, tmp_path / "other-name")
+    assert any("single name" in p for p in tool.check(db))

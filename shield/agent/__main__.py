@@ -3694,6 +3694,11 @@ async def handle_command(
         elif kind != "disabled":
             logger.warning("set_router_backend: loại không hỗ trợ %r", kind)
             return
+        refused = router_backends.config_problem(backend_config)
+        if refused:
+            logger.warning("set_router_backend bị từ chối: %s", refused)
+            await ipc.broadcast("router_backend_error", {"error": refused})
+            return
         store.set_baseline(ROUTER_BACKEND_CONFIG_KEY, json.dumps(backend_config))
         store.add_audit_log("set_router_backend", backend_config, "OK")
         logger.info("Đã cấu hình router backend: %s", kind)
