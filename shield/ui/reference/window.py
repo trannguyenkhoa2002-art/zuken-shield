@@ -18,7 +18,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QLabel, QScrollArea, QWidget
 
 from shield.ui.reference import synthetic
 from shield.ui.reference import tokens as tk
@@ -270,6 +270,11 @@ class ReferenceWindow(QWidget):
     def _on_page_shown(self, _attr: str) -> None:
         for widget in self._dashboard():     # hidden, so the globe stops drawing too
             widget.hide()
+        area = self.pages.current_page()     # from its top, not where an earlier visit scrolled to
+        while area is not None and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if area is not None:
+            area.verticalScrollBar().setValue(0)
         self._sync_rail()
         self.toast.raise_()
 

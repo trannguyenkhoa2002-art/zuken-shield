@@ -81,6 +81,15 @@ def test_pages_stay_inside_their_area(win, size):
     assert win.pages.width() >= win.pages.minimumSizeHint().width()
 
 
+def test_a_page_opens_at_its_top(win):
+    win.rail.items["Timeline"].click()
+    area = win.pages.evidence_tab.parentWidget().parentWidget()
+    area.verticalScrollBar().setValue(200)
+    assert area.verticalScrollBar().value() > 0
+    win.rail.items["Explorer"].click()
+    assert area.verticalScrollBar().value() == 0
+
+
 def test_no_page_was_lost_and_the_monitoring_switch_stays(win):
     win.rail.items["Settings"].click()
     count = sum(section.count() for section in win.pages._section_tabs)
