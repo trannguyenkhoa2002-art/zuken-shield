@@ -56,6 +56,9 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
         echo "!!  Không bật được shield-notify (user unit) — Shield vẫn chạy, nhưng" >&2
         echo "!!  thông báo desktop và cảnh báo 'agent không chạy' sẽ không hiện." >&2
     fi
+    # An upgrade, rollback and retry within StartLimitIntervalSec must not count
+    # as a crash loop.
+    systemctl reset-failed shield-privileged.service shield-agent.service 2>/dev/null || true
     if ! systemctl enable --now shield-privileged.service shield-agent.service; then
         echo "!!  Không khởi động được service Shield." >&2
         systemctl --no-pager --full status shield-privileged.service shield-agent.service || true

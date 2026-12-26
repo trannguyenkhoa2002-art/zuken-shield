@@ -8,6 +8,7 @@ case "$1" in
     abort-upgrade|abort-install)
         # preinst refused or failed: the previous release is still installed.
         if [ -d /run/systemd/system ] && [ -e /opt/shield/.venv/bin/python ]; then
+            systemctl reset-failed shield-privileged.service shield-agent.service 2>/dev/null || true
             systemctl start shield-privileged.service shield-agent.service shield-guardian.timer || true
         fi
         ;;

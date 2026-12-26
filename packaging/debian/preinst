@@ -22,6 +22,7 @@ fi
 
 restart_services() {
     [ -d /run/systemd/system ] && [ -e /opt/shield/.venv/bin/python ] || return 0
+    systemctl reset-failed shield-privileged.service shield-agent.service 2>/dev/null || true
     systemctl start shield-privileged.service shield-agent.service shield-guardian.timer || true
 }
 trap 'restart_services' ERR
