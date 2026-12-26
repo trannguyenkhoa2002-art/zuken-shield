@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from shield.agent.authority import process_start_time
+from shield.common.diaglog import event
 
 logger = logging.getLogger("shield.ipc")
 
@@ -47,6 +48,10 @@ MAX_MESSAGE_BYTES = 64 * 1024
 SUBSCRIBE_NOTIFICATIONS = "subscribe_desktop_notifications"
 RATE_LIMIT_COMMANDS = 60
 RATE_WINDOW_S = 10.0
+# Thông báo desktop chưa ai nhận (shield-notify nối lại mỗi 5 giây, hoặc người
+# dùng chưa đăng nhập): giữ tối đa chừng này, không cũ hơn chừng này. Chỉ trong RAM.
+PENDING_NOTIFICATIONS_MAX = 20
+PENDING_NOTIFICATION_MAX_AGE_S = 3600.0
 
 
 def allowed_uids() -> set[int] | None:
@@ -89,6 +94,15 @@ def default_socket_path() -> Path:
     return Path(runtime_dir) / "shield" / "shield.sock"
 
 
+def _boot_clock() -> float:
+    """Đơn điệu VÀ tính cả lúc máy ngủ; đồng hồ tường có thể nhảy khi NTP đồng bộ."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _age_text(seconds: float) -> str:
+    return f"{int(seconds)} giây" if seconds < 60 else f"{int(seconds // 60)} phút"
+
+
 class IpcServer:
     """Broadcast JSON-lines cho tất cả UI client đang kết nối."""
 
@@ -105,6 +119,8 @@ class IpcServer:
         # phiên thật sự nhận là thứ notifier phải biết để không báo "đã gửi"
         # khi không ai nghe.
         self._notification_clients: set[str] = set()
+        # (thời điểm, payload ĐÃ CHE) chờ phiên đăng ký đầu tiên.
+        self._pending_notifications: deque[tuple[float, dict]] = deque(maxlen=PENDING_NOTIFICATIONS_MAX)
 
     async def start(self) -> None:
         self.sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +220,7 @@ class IpcServer:
                     logger.info("shield-notify đăng ký nhận thông báo desktop (uid=%s pid=%s)", uid, pid)
                     await self.send_to(client_id, "notifications_subscribed",
                                        {"request_id": request_id})
+                    await self._send_pending_notifications(client_id)
                     continue
                 msg["_peer"] = peer
                 if self._on_command is not None:
@@ -230,14 +247,40 @@ class IpcServer:
             return False
 
     async def send_desktop_notification(self, payload: dict) -> int:
-        """Gửi thông báo tới mọi `shield-notify` đã đăng ký; trả về số phiên nhận."""
+        """Gửi thông báo tới mọi `shield-notify` đã đăng ký; trả về số phiên nhận.
+
+        0 phiên: giữ lại cho phiên đăng ký đầu tiên (`_send_pending_notifications`).
+        """
         delivered = 0
         for client_id in list(self._notification_clients):
             if await self.send_to(client_id, "desktop_notification", payload):
                 delivered += 1
             else:
                 self._notification_clients.discard(client_id)
+        if not delivered:
+            # Cùng một nội dung lặp lại chỉ giữ MỘT bản, mang thời điểm mới nhất:
+            # một sự cố lặp không được đẩy các thông báo khác ra khỏi hàng.
+            for item in [i for i in self._pending_notifications if i[1] == payload]:
+                self._pending_notifications.remove(item)
+            self._pending_notifications.append((_boot_clock(), payload))
         return delivered
+
+    async def _send_pending_notifications(self, client_id: str) -> None:
+        """Trả các thông báo đang chờ cho phiên vừa đăng ký, nói rõ là báo muộn."""
+        sent = expired = 0
+        while self._pending_notifications:
+            raised_at, payload = self._pending_notifications.popleft()
+            age = _boot_clock() - raised_at
+            if age > PENDING_NOTIFICATION_MAX_AGE_S:
+                expired += 1
+                continue
+            late = {**payload, "body": f"[Báo muộn — xảy ra {_age_text(age)} trước] {payload.get('body', '')}"}
+            if not await self.send_to(client_id, "desktop_notification", late):
+                self._pending_notifications.appendleft((raised_at, payload))
+                break
+            sent += 1
+        if sent or expired:
+            logger.info(event("desktop_notifications_delivered_late", count=sent, expired=expired or None))
 
     def has_clients(self) -> bool:
         """Có giao diện nào đang nghe không.
