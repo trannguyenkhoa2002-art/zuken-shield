@@ -231,18 +231,19 @@ def wal_bytes(db: Path) -> int:
 
 def settle(db: Path, timeout_s: float = 1800, pause_s: float = 2, small: int = 512 * MIB) -> None:
     """Empty the WAL while the agent keeps writing. PASSIVE never blocks it; the final
-    TRUNCATE waits at most two seconds for its turn and is simply tried again."""
+    TRUNCATE runs only when little is left and waits a quarter of a second for its turn
+    (3.0.0a11 gives up a write after five seconds); it is simply tried again."""
     if wal_bytes(db) <= small:
         return
     deadline = time.monotonic() + timeout_s
     print(f"write-ahead log: {wal_bytes(db) // MIB} MiB; writing it back (this can take several minutes)", flush=True)
-    connection = sqlite3.connect(f"{db.absolute().as_uri()}?mode=rw", uri=True, timeout=2, isolation_level=None)
+    connection = sqlite3.connect(f"{db.absolute().as_uri()}?mode=rw", uri=True, timeout=0.25, isolation_level=None)
     try:
         while True:
             try:
                 _busy, total, done = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 # Nearly everything is in the database: the rest is what arrived meanwhile.
-                if total - done <= 50_000:
+                if total - done <= 5_000:
                     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc) and "busy" not in str(exc):

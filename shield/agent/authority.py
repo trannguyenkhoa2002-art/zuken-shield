@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -110,33 +112,80 @@ def required_action(cmd: object) -> str | None:
     return None
 
 
+MAX_SHOWN_VALUE = 200
+MAX_SHOWN_TARGET = 700
+_PARAMETER_NAME = re.compile(r"[a-z_]{1,32}")
+
+
+def request_problem(cmd: str, msg: dict) -> str:
+    """Why a guarded request cannot be shown truthfully, or "". It is refused, never
+    shortened: whatever the dialog left out would be approved unseen."""
+    def number(value: object) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    for key in DIALOG_FIELDS.get(cmd, ()):
+        value = msg.get(key)
+        if value is None:
+            continue
+        if key in ("enabled", "include_events", "include_alerts") and not isinstance(value, bool):
+            return f"{key} must be true or false"
+        if key == "duration_s" and not (number(value) and value >= 0):
+            return "duration_s must be a number"
+        if key == "hours" and not (number(value) and value > 0):
+            return "hours must be a positive number"
+        items: list = [value]
+        if isinstance(value, dict):
+            if key != "params" or len(value) > 6 or not all(
+                    isinstance(k, str) and _PARAMETER_NAME.fullmatch(k) for k in value):
+                return f"{key} has unexpected names"
+            if not isinstance(value.get("preserve_dns", False), bool):
+                return "preserve_dns must be true or false"
+            items = list(value.values())
+        elif isinstance(value, (list, tuple)):
+            items = list(value)
+        if any(not isinstance(item, (str, int, float, bool, type(None))) or len(str(item)) > MAX_SHOWN_VALUE
+               for item in items):
+            return f"{key} is too long or nested"
+    if len(_shown_target(cmd, msg)) > MAX_SHOWN_TARGET:
+        return "the request is too long to show"
+    return ""
+
+
+def _clean(text: str) -> str:
+    return "".join(c if c.isascii() and (c.isalnum() or c in ".:/_-*") else "_" for c in text)
+
+
+def _shown_target(cmd: str, msg: dict) -> str:
+    def shown(value: object) -> str:
+        if isinstance(value, dict):
+            return "+".join(f"{_clean(str(k))}:{shown(v)}" for k, v in value.items()) or "none"
+        if isinstance(value, (list, tuple)):
+            return "+".join(shown(v) for v in value) or "none"
+        return "unspecified" if value is None or value == "" else _clean(str(value))
+    if cmd not in DIALOG_FIELDS:
+        return "unknown"
+    fields = DIALOG_FIELDS[cmd]
+    if len(fields) == 1:
+        return shown(msg.get(fields[0]))
+    parts = []
+    for key in fields:
+        value = msg.get(key)
+        if key == "duration_s" and not value:
+            parts.append("NO_END_TIME")
+        elif value is not None or cmd != "set_router_backend":
+            parts.append(f"{key}={shown(value)}")
+    return ",".join(parts) or "-"
+
+
 def request_details(cmd: str, msg: dict, pid: int) -> dict[str, str]:
     """What the authentication dialog says. The target comes from the message: plain
     characters only, so it cannot imitate other text of the dialog."""
-    def clean(text: str, limit: int = 64) -> str:
-        text = "".join(c if c.isascii() and (c.isalnum() or c in ".:/_-*") else "_" for c in text)
-        return text if len(text) <= limit else text[:limit - 3] + "..."
-
-    def shown(value: object) -> str:
-        if isinstance(value, dict):
-            return "+".join(f"{clean(str(k), 24)}:{shown(v)}" for k, v in list(value.items())[:4]) or "none"
-        if isinstance(value, (list, tuple)):
-            return "+".join(shown(v) for v in value[:8]) or "none"
-        return "unspecified" if value is None or value == "" else clean(str(value))
-    fields = DIALOG_FIELDS.get(cmd, ())
-    if cmd not in DIALOG_FIELDS:
-        target = "unknown"
-    elif len(fields) == 1:
-        target = shown(msg.get(fields[0]))
-    else:
-        target = ",".join(f"{key}={shown(msg.get(key))}" for key in fields
-                          if msg.get(key) is not None or cmd != "set_router_backend") or "-"
+    target = _shown_target(cmd, msg)
     try:
         program = os.readlink(f"/proc/{int(pid)}/exe")
     except OSError:
         program = "?"
 
-    return {"command": clean(cmd), "target": target[:400], "program": clean(program), "pid": str(int(pid))}
+    return {"command": _clean(cmd)[:64], "target": target[:MAX_SHOWN_TARGET], "program": _clean(program)[:200], "pid": str(int(pid))}
 
 
 def process_start_time(pid: int, proc_root: Path = Path("/proc")) -> int | None:
@@ -222,7 +271,8 @@ async def guarded_command(msg: dict, handler: Callable[[dict], Awaitable[None]],
     if authorizer is not None and (action is not None or cmd not in OPEN_COMMANDS):
         raw = msg.get("_peer")
         peer: dict = raw if isinstance(raw, dict) else {}
-        decision = await authorizer.authorize(cmd, peer, msg)
+        problem = request_problem(cmd, msg)
+        decision = Decision(False, problem) if problem else await authorizer.authorize(cmd, peer, msg)
         principal = f"uid={peer.get('uid', '?')}:pid={peer.get('pid', '?')}:client={peer.get('client_id', '')}"
         record = {"cmd": cmd[:64], "principal": principal, "action": action,
                   "target": request_details(cmd, msg, 0)["target"]}

@@ -165,6 +165,51 @@ def test_an_extra_field_cannot_present_a_false_target(msg, must, must_not):
     assert all(m in target for m in must) and not any(m in target for m in must_not), target
 
 
+@pytest.mark.parametrize("msg", [
+    {"cmd": "response_execute", "action": "quarantine_file",
+     "params": {"path:/home/u/malware.bin": "", "a": 1, "path": "/etc/hosts"}},
+    {"cmd": "response_execute", "action": "quarantine_file", "params": {"path": "/a" * 200}},
+    {"cmd": "response_execute", "action": "quarantine_file", "params": {"path": {"x": 1}}},
+    {"cmd": "response_execute", "action": "x", "params": dict.fromkeys("abcdefg", 1)},
+    {"cmd": "set_response_kill_switch", "enabled": "false"},
+    {"cmd": "suppression_add", "rule_pattern": "X", "hours": float("nan")},
+    {"cmd": "pause_monitoring", "scope": "all", "duration_s": "3600"},
+    {"cmd": "set_tarpit", "enabled": True, "ports": list(range(10000, 10400))},
+])
+def test_what_the_dialog_cannot_show_truthfully_is_refused_without_a_dialog(msg, tmp_path):
+    store, handled, sent, asked = Store(tmp_path / "s.db"), [], [], []
+
+    class Ipc:
+        async def send_to(self, _client, kind, data):
+            sent.append((kind, data["code"]))
+
+    async def handler(m):
+        handled.append(m)
+
+    async def runner(argv):
+        asked.append(argv)
+        return 0
+    gate = authority.PolkitAuthorizer(runner, pkcheck="/usr/bin/pkcheck")
+    asyncio.run(guarded_command({**msg, "_peer": {"client_id": "c", "uid": 1000, "pid": os.getpid()}}, handler,
+                                store=store, ipc=Ipc(), authorizer=gate))
+    store.close()
+    assert (handled, asked, sent) == ([], [], [("command_error", "not_authorized")])
+
+
+@pytest.mark.parametrize("msg,text", [
+    ({"cmd": "pause_monitoring", "scope": "all"}, "scope=all,NO_END_TIME"),
+    ({"cmd": "pause_monitoring", "scope": "all", "duration_s": 0}, "scope=all,NO_END_TIME"),
+    ({"cmd": "pause_monitoring", "scope": "all", "duration_s": 3600}, "scope=all,duration_s=3600"),
+    ({"cmd": "response_execute", "action": "stop_process", "params": {"pid": 5, "start_ticks": "77"}},
+     "action=stop_process,params=pid:5+start_ticks:77"),
+    ({"cmd": "set_scan_schedule", "enabled": True, "days": [1, 3], "time": "03:30"},
+     "enabled=True,days=1+3,time=03:30"),
+])
+def test_ordinary_requests_of_the_ui_are_shown_in_full(msg, text):
+    assert authority.request_problem(msg["cmd"], msg) == "" and authority.request_details(
+        msg["cmd"], msg, os.getpid())["target"] == text
+
+
 def test_a_value_cannot_imitate_another_field():
     target = request_details("trust_device", {"mac": "aa,hours=1 (safe)\n"}, os.getpid())["target"]
     assert target == "aa_hours_1__safe__"

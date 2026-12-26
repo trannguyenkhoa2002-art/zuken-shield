@@ -57,7 +57,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   deletions by swapping the folder for a symlink (S-09).
 - A client that connects and never reads can no longer stop detection and storage;
   it is disconnected. One user can hold at most 32 connections.
-- The password dialog and the audit log show the fields the command really uses.
+- The password dialog and the audit log show the fields the command really uses. A
+  request that cannot be shown in full is refused.
 - A custom router script runs as root, so the script and its folders must belong to
   root and be writable by root only. Setting the router source always asks again.
 - Quarantined databases are no longer writable by group `shield`.
