@@ -59,7 +59,12 @@ class DashboardSummary(QObject):
             self._pending = request_id
 
     def on_message(self, msg: dict) -> None:
-        if self.closed or not isinstance(msg, dict) or msg.get("type") != "dashboard_summary":
+        if self.closed or not isinstance(msg, dict):
+            return
+        if msg.get("type") == "monitoring_state":     # paused or resumed: ask now, not in 30 s
+            self.request()
+            return
+        if msg.get("type") != "dashboard_summary":
             return
         data = msg.get("data")
         if not isinstance(data, dict) or not self._pending or data.get("request_id") != self._pending:

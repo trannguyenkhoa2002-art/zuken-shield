@@ -15,8 +15,17 @@ ExecStart=/opt/shield/.venv/bin/shield-notify
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
+# KHÔNG dùng PrivateTmp/ProtectSystem ở đây: trong unit của NGƯỜI DÙNG chúng cần
+# user namespace, và AppArmor của Ubuntu gán hồ sơ `unprivileged_userns` cho tiến
+# trình đó, hồ sơ này chặn mở socket agent (EACCES). Kết quả đo trên máy thật:
+# không thông báo nào tới được màn hình. Các mục dưới không cần namespace.
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
 MemoryMax=96M
 
 [Install]

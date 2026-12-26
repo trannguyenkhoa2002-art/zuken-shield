@@ -2744,26 +2744,34 @@ class Store:
         fsync từng commit, commit vẫn chiếm ~5,4/8,5 giây vì mỗi event tốn
         ~2,4 commit (event, graph, hành vi). Gộp event + graph làm một.
 
-        Graph chạy trong SAVEPOINT: dựng graph lỗi thì graph quay lui nhưng
-        event VẪN được lưu — đúng hành vi trước đây, khi event đã commit riêng
-        trước graph. Lỗi graph được ném lại SAU commit để chỗ gọi ghi nhận.
+        Dựng graph lỗi thì graph quay lui nhưng event VẪN được lưu: giao dịch
+        chung bị huỷ, rồi event được ghi lại một mình. Lỗi graph được ném lại
+        SAU commit để chỗ gọi ghi nhận.
+
+        KHÔNG dùng SAVEPOINT ở đây. SQLite đổ nhật ký của SAVEPOINT ra một file
+        `/var/tmp/etilqs_*` cho gần như mỗi event; eBPF thấy file đó, ghi thành
+        một event `file_write` mới, và vòng lặp tự nuôi nó. Đo ngày 26/12/2026
+        trên máy thật: 51.448 trong 60.000 event gần nhất là của chính Shield.
         """
         from shield.evidence.resolver import resolve
 
         graph_error: Exception | None = None
         written = (0, 0)
-        with self.conn:
-            self._insert_event_row(ev)
-            entities, edges = resolve(ev)
-            if entities or edges:
-                self.conn.execute("SAVEPOINT graph_ingest")
-                try:
-                    written = EvidenceGraph(self.conn).ingest(entities, edges)
-                    self.conn.execute("RELEASE graph_ingest")
-                except (sqlite3.DatabaseError, ValueError) as exc:
-                    self.conn.execute("ROLLBACK TO graph_ingest")
-                    self.conn.execute("RELEASE graph_ingest")
-                    graph_error = exc
+        try:
+            with self.conn:
+                self._insert_event_row(ev)
+                entities, edges = resolve(ev)
+                if entities or edges:
+                    try:
+                        written = EvidenceGraph(self.conn).ingest(entities, edges)
+                    except (sqlite3.DatabaseError, ValueError) as exc:
+                        graph_error = exc
+                        raise
+        except (sqlite3.DatabaseError, ValueError):
+            if graph_error is None:
+                raise
+            with self.conn:
+                self._insert_event_row(ev)
         self.touch_collector_event(ev.source, ev.ts)
         if graph_error is not None:
             raise GraphIngestError(str(graph_error)) from graph_error

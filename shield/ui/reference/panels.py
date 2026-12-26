@@ -64,7 +64,7 @@ COLOR = {"orange": tk.ORANGE, "cyan": tk.CYAN, "blue": tk.BLUE, "red": tk.RED,
 TONE_COLOR = {"neutral": tk.TEXT_DIM, "pending": tk.SKY, "warning": tk.AMBER,
               "critical": tk.RED, "ok": tk.CYAN_BRIGHT}
 AGENT_COLOR = {"connected": tk.CYAN_BRIGHT, "connecting": tk.AMBER, "disconnected": tk.RED,
-               "error": tk.RED, "unknown": tk.TEXT_DIM}
+               "error": tk.RED, "unknown": tk.TEXT_DIM, "paused": tk.AMBER, "paused_part": tk.AMBER}
 
 
 def plain(widget: QLabel) -> QLabel:

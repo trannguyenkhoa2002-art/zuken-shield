@@ -28,6 +28,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The size cap no longer counts the write-ahead log. In 3.0.0a11 a large WAL made
   the agent delete 50,000 old events a minute without freeing space (Task 081).
+- Storing an event no longer creates a temporary SQLite file. The kernel telemetry
+  recorded each of those files as a new event, which created the next one; on the
+  reference workstation 86% of recent events came from Shield itself.
+- Desktop notifications work on Ubuntu again: the sandbox options of
+  `shield-notify` made AppArmor deny it the agent socket.
+- A packet collector that is not installed no longer raises "has stopped".
+- The Command Center header says when monitoring is paused.
 
 ### Added
 

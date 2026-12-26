@@ -30,6 +30,7 @@ from shield.common.models import Event
 logger = logging.getLogger("shield.packet_ingest")
 
 RECONNECT_DELAY_S = 5.0
+INSTALL_DIR = "/opt/shield-packet-collector"
 # Trần nhận. Helper lụt gói không được làm vòng lặp sự kiện của agent đói.
 MAX_EVENTS_PER_S = 2000
 
@@ -112,7 +113,10 @@ async def ingest_loop(event_bus: Bus, *, socket_path: str = SOCKET_PATH,
                 with contextlib.suppress(Exception):
                     store.set_collector_health(
                         "packet_ingest", "helper", False,
-                        "shield-packet-collector chưa cài hoặc chưa chạy")
+                        "shield-packet-collector đã cài nhưng chưa chạy"
+                        if os.path.isdir(INSTALL_DIR) else
+                        # "not available": gói tuỳ chọn, không báo động là "đã dừng"
+                        "shield-packet-collector not available (chưa cài)")
             if not retry:
                 return
             await asyncio.sleep(RECONNECT_DELAY_S)

@@ -187,3 +187,20 @@ def test_the_globe_only_animates_in_the_window_in_use(live, monkeypatch):
     monkeypatch.setattr(ReferenceWindow, "isActiveWindow", lambda _self: True)
     globe._tick()
     assert globe._t > before and globe._timer.interval() == 33
+
+
+@pytest.mark.parametrize(("scopes", "title"), [
+    (["active_scan", "capture", "passive"], "ref.agent.paused"), (["active_scan"], "ref.agent.paused_part"),
+    ([], "ref.agent.connected")])
+def test_the_header_says_when_monitoring_is_paused(live, scopes, title):
+    from shield.ui.i18n import t
+
+    window, client, _navigator = live
+    client.connection_status.emit(True)
+    asked = len(client.sent)
+    client.message_received.emit({"type": "monitoring_state", "data": {"paused": scopes}})
+    assert len(client.sent) == asked + 1, "a pause must be asked about at once"
+    client.reply(**COUNTS, paused=scopes)
+    assert window.topbar.agent_title.text() == t(title)
+    client.connection_status.emit(False)
+    assert window.topbar.agent_title.text() == t("ref.agent.disconnected")

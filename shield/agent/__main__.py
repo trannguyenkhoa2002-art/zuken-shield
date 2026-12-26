@@ -2830,7 +2830,8 @@ async def handle_command(
         counts = await asyncio.to_thread(dashboard_summary, Path(store.path).absolute(), since)
         integrity, _detail, _value = await asyncio.to_thread(store.integrity_health)
         await ipc.send_to(client_id, "dashboard_summary", {
-            "request_id": request_id, "since": since, "ts": now_ts, "database": integrity, **counts})
+            "request_id": request_id, "since": since, "ts": now_ts, "database": integrity,
+            "paused": monitoring.state().to_dict()["paused"], **counts})
 
     elif cmd == "assessment_run_default":
         # Only the bundled, reviewed local-only profile is exposed over IPC.

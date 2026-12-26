@@ -177,7 +177,13 @@ class ReferenceWindow(QWidget):
         from shield.ui.i18n import t
 
         sub = detail if (state == "error" and detail) else t(f"ref.agent.{state}_sub") if state != "error" else ""
-        self.topbar.set_agent_state(state, t(f"ref.agent.{state}"), sub, t("ref.agent.tooltip"))
+        paused = (self._summary or {}).get("paused") if state == "connected" else None
+        if paused:
+            # Connected but not watching must never look like normal operation.
+            shown = "paused" if "passive" in paused else "paused_part"
+            self.topbar.set_agent_state(shown, t(f"ref.agent.{shown}"), t("ref.agent.connected"), t("ref.agent.tooltip"))
+        else:
+            self.topbar.set_agent_state(state, t(f"ref.agent.{state}"), sub, t("ref.agent.tooltip"))
         self._agent_state = state
         self._show_health()
 
@@ -201,7 +207,10 @@ class ReferenceWindow(QWidget):
                 card.set_measured(f"{value:,}", caption, t(f"ref.metric.{key}_tip"))
             else:
                 card.set_unavailable(t("ref.metric.unavailable"), t("ref.metric.unavailable_tip"))
-        self._show_health()
+        if self.binding is None:            # still being built
+            self._show_health()
+        else:
+            self._on_agent(self.binding.agent, self.binding.agent_detail)
 
     def _show_health(self) -> None:
         from shield.ui.i18n import t
